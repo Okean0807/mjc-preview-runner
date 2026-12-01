@@ -1,0 +1,123 @@
+# MJC Phase 5.29.9 - libbpf/CO-RE exec argv detector: corrective engineering and final verification
+# (TEST BRANCH ONLY; FAKE markers assembled at runtime; references no repository secret; never starts the real harness;
+# never contacts Supabase). Runs only on pushes to the isolated test branch. The run plan (run1 | run2) is read from test-5299/RUN_PLAN.
+name: mjc-5299-argv-detector
+on:
+  push:
+    branches: [test/mjc-5299-argv-detector]
+permissions:
+  contents: read
+concurrency:
+  group: mjc-5299-argv-detector
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  detector:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ACCEPTED_COMMIT: 548c5f3dd2027af9480d0abe860da6c026240ccf
+      RUNNER_ZIP_SHA256: "b6cbd029fd650019263bf7409ada54c06fe02eddd0a908fc29b60f3c30c5e0d7"
+      TOOLS_ZIP_SHA256: "b931bcdabd81bb6cc9fad3607de024501ccd453d7a283bec21756bbd94ded78e"
+      LOCK_SHA256: "f3e21750f85e81d62a9a93a8ef3dcc73cee4487b9a8baee999074a9ff503083f"
+    steps:
+      - name: 1 fetch this commit and the accepted commit (token via env)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraheader
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}" "${ACCEPTED_COMMIT}"
+          git checkout -q "${GITHUB_SHA}"
+          for p in .github/workflows/mjc-preview-part1.yml MJC-PHASE-5.26.12-evidence.zip mjc-5291-tools.zip; do
+            a="$(git rev-parse "${ACCEPTED_COMMIT}:$p")"; b="$(git rev-parse "${GITHUB_SHA}:$p")"
+            [ "$a" = "$b" ] && echo "identical to the accepted commit: $p" || { echo "DIFFERS: $p"; exit 1; }
+          done
+          if grep -q 'secrets\.' .github/workflows/mjc-5299-argv-detector.yml; then echo "test workflow references secrets"; exit 1; fi
+          echo "test workflow references no repository secret"
+          echo "run plan: $(cat test-5299/RUN_PLAN)"
+
+      - name: 2 verify pinned inputs
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          echo "${RUNNER_ZIP_SHA256}  MJC-PHASE-5.26.12-evidence.zip" | sha256sum -c -
+          echo "${TOOLS_ZIP_SHA256}  mjc-5291-tools.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/in/pkg" "$RUNNER_TEMP/in/tools-x"
+          unzip -q MJC-PHASE-5.26.12-evidence.zip -d "$RUNNER_TEMP/in/pkg"
+          unzip -q mjc-5291-tools.zip -d "$RUNNER_TEMP/in/tools-x"
+          (cd "$RUNNER_TEMP/in/pkg" && sha256sum -c --quiet SHA256SUMS) && echo "runner package manifest OK"
+          (cd "$RUNNER_TEMP/in/tools-x/tools" && sha256sum -c --quiet SHA256SUMS) && echo "tools manifest OK"
+          echo "${LOCK_SHA256}  $RUNNER_TEMP/in/pkg/runner/package-lock.json" | sha256sum -c -
+
+      - name: 3 install runner, tools, stand-in, build dependencies (clang, libbpf-dev), strace (no secrets)
+        run: |
+          set -euo pipefail
+          cp -a "$RUNNER_TEMP/in/pkg/runner" "$RUNNER_TEMP/runner"
+          (cd "$RUNNER_TEMP/runner" && npm ci --ignore-scripts --no-audit --no-fund >/dev/null)
+          sudo install -d -m 0755 /opt/mjc /opt/mjc/rehearsal
+          sudo cp -a "$RUNNER_TEMP/runner" /opt/mjc/runner
+          sudo cp -a "$RUNNER_TEMP/in/tools-x/tools" /opt/mjc/tools
+          T="$RUNNER_TEMP/src/test-5299"
+          sudo cp "$T/probe.mjs" /opt/mjc/rehearsal/
+          sudo chown -R root:root /opt/mjc && sudo chmod -R go-w /opt/mjc
+          sudo chmod 0755 /opt/mjc/tools/sandbox-run.sh /opt/mjc/tools/inner.sh /opt/mjc/tools/make-certs.sh
+          chmod 0755 "$RUNNER_TEMP" "$RUNNER_TEMP/src" "$T" "$T"/*.sh "$T"/*.py
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang libbpf-dev libelf-dev zlib1g-dev pkg-config strace >/dev/null
+          echo "clang: $(clang --version | head -1)"; echo "libbpf-dev: $(dpkg-query -W -f '${Version}' libbpf-dev)"; echo "strace: $(strace -V | head -1)"
+
+      - name: 4 preflight - image, kernel, BTF, capabilities, tracepoint layouts (stop if eBPF prerequisites are missing)
+        run: |
+          set -euo pipefail
+          echo "image: ImageOS=${ImageOS:-?} ImageVersion=${ImageVersion:-?}"; grep PRETTY_NAME /etc/os-release; echo "kernel: $(uname -r)"; echo "cpus: $(nproc)"
+          echo "BTF: $(test -f /sys/kernel/btf/vmlinux && echo present || echo MISSING)"
+          echo "unprivileged_bpf_disabled=$(cat /proc/sys/kernel/unprivileged_bpf_disabled) perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)"
+          echo "root capabilities:"; sudo grep -E 'Cap(Eff|Bnd)' /proc/self/status
+          echo "cgroup2: $(stat -fc %T /sys/fs/cgroup)"
+          for e in syscalls/sys_enter_execve syscalls/sys_enter_execveat syscalls/sys_exit_execve syscalls/sys_exit_execveat sched/sched_process_exec sched/sched_process_exit; do
+            echo "--- $e"; sudo grep -E 'field:' "/sys/kernel/tracing/events/$e/format" | grep -vE 'common_' | sed 's/^[[:space:]]*//'
+          done
+          test -f /sys/kernel/btf/vmlinux
+
+      - name: 5 build the detector (BPF objects + loader) and record their hashes
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/src/test-5299/build.sh" "$RUNNER_TEMP/build" >/dev/null
+          chmod 0755 "$RUNNER_TEMP/build"; (cd "$RUNNER_TEMP/build" && sha256sum *)
+
+      - name: 6 offline unit tests (no root, no BPF)
+        run: python3 "$RUNNER_TEMP/src/test-5299/test_5299_offline.py"
+
+      - name: 7 detector verification (plan from RUN_PLAN; eBPF + independent strace; FAKE markers only)
+        run: |
+          set -euo pipefail
+          PLAN="$(cat "$RUNNER_TEMP/src/test-5299/RUN_PLAN")"
+          sudo env "PATH=$PATH" "RUNNER_TEMP=$RUNNER_TEMP" unshare --mount --propagation private python3 "$RUNNER_TEMP/src/test-5299/run_5299.py" "$RUNNER_TEMP/r" "$RUNNER_TEMP/build" "$PLAN"
+
+      - name: 8 final leak sweep, then result files (marker-free) to the log
+        if: always()
+        run: |
+          set -euo pipefail
+          sudo env "PATH=$PATH" "RUNNER_TEMP=$RUNNER_TEMP" python3 "$RUNNER_TEMP/src/test-5299/final_sweep_5299.py" | tee "$RUNNER_TEMP/sweep.txt"
+          { echo "## MJC Phase 5.29.9 - libbpf exec argv detector"; echo '```'; sudo cat "$RUNNER_TEMP"/r/run.log 2>/dev/null | grep -E "PASS;|^(PASS|FAIL|NOT RUN|NOT VALID|STOP)" | cut -c1-160; cat "$RUNNER_TEMP/sweep.txt"; echo '```'; } > "$RUNNER_TEMP/summary.md"
+          sudo env "PATH=$PATH" python3 "$RUNNER_TEMP/src/test-5299/final_sweep_5299.py" --file "$RUNNER_TEMP/summary.md"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ -d "$RUNNER_TEMP/r" ]; then
+            sudo find "$RUNNER_TEMP/r" -type f | sort | while read -r f; do
+              sudo env "PATH=$PATH" python3 "$RUNNER_TEMP/src/test-5299/final_sweep_5299.py" --file "$f" >/dev/null || { echo "MARKER in $f - not printed"; continue; }
+              echo "=== FILE ${f#$RUNNER_TEMP/r/}"; sudo cat "$f"; echo; echo "=== END"
+            done
+          fi
+
+      - name: 9 cleanup
+        if: always()
+        run: sudo rm -rf /opt/mjc /run/mjc-ttest "$RUNNER_TEMP/src" "$RUNNER_TEMP/in" "$RUNNER_TEMP/runner" "$RUNNER_TEMP/r" "$RUNNER_TEMP/build" || true
