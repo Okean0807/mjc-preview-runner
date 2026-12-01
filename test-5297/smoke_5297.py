@@ -128,6 +128,34 @@ chk("T2.4 strace of the NEW chain (sandbox-run.sh -> unshare -> inner.sh -> setp
 if RESULTS and not any(v in new_txt for v in _RED): shutil.copy(st_new, f"{RESULTS}/strace-new-chain.txt")
 os.remove(st_new)
 
+print("== T2b system-wide execve tracing (eBPF/bpftrace): deterministic argv check of EVERY process on the machine, not only the traced tree ==")
+def bpf_trace(action):
+    """Runs `action()` while bpftrace records the argv of every execve on the machine. Returns (status, text). The text is kept in memory only."""
+    bt = shutil.which("bpftrace")
+    if not bt: return ("NOT RUN (bpftrace not installed)", "")
+    for prog in ('tracepoint:syscalls:sys_enter_execve { printf("EXEC %d ", pid); join(args.argv); }', 'tracepoint:syscalls:sys_enter_execve { printf("EXEC %d ", pid); join(args->argv); }'):
+        fd, outp = tempfile.mkstemp(prefix="bpf-"); os.close(fd)
+        p = subprocess.Popen([bt, "-o", outp, "-e", prog], env={"PATH": os.environ["PATH"], "BPFTRACE_STRLEN": "200"}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        ready = False
+        for _ in range(100):
+            time.sleep(0.1)
+            if p.poll() is not None: break
+            subprocess.run(["/bin/true"]); txt = open(outp, errors="replace").read()
+            if "EXEC" in txt: ready = True; break
+        if not ready:
+            p.kill(); p.wait(); os.remove(outp); continue
+        action(); time.sleep(1.0)
+        p.send_signal(signal.SIGINT); p.wait(timeout=30)
+        txt = open(outp, errors="replace").read(); os.remove(outp)
+        return ("ok", txt)
+    return ("NOT RUN (bpftrace could not attach)", "")
+st, txt = bpf_trace(lambda: subprocess.run([f"{HERE}/old-transport-control.sh"], env={"PATH": os.environ["PATH"], **D}, capture_output=True))
+if st != "ok": print(f"T2.5 {st}")
+else: chk("T2.5 system-wide eBPF execve trace catches the secrets in argv of the OLD pattern (detector valid)", any(v in txt for v in D.values()), f"execve events={txt.count('EXEC ')}")
+st, txt = bpf_trace(lambda: run_sandbox(exec_args(NODE, f"{REH}/probe.mjs", "300"), carrier=rec(D), env=with_allow()))
+if st != "ok": print(f"T2.6 {st}")
+else: chk("T2.6 system-wide eBPF execve trace of the NEW chain (every process on the runner): no secret value in ANY argv", txt.count("EXEC ") >= 20 and not any(v in txt for v in _RED), f"execve events={txt.count('EXEC ')}")
+del txt
 print("== T3 the harness still authenticates through sandbox + gateway with credentials from its environment ==")
 rc, out, err, o = run_sandbox(exec_args(f"{RUNNER}/node_modules/.bin/tsx", f"{SMOKE}/auth-smoke.mts"), carrier=rec(D), env=with_allow(), observe=True)
 recs = [json.loads(l) for l in open(recfile) if l.strip()]

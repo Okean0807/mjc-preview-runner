@@ -7,7 +7,7 @@ import json, os, re, shutil, subprocess, sys
 PR, OUT = sys.argv[1], sys.argv[2]; T = "/opt/mjc/tools"; HERE = os.path.dirname(os.path.abspath(__file__))
 LX = 'os.execve(o["cmd"][0], o["cmd"], env)'
 M = [  # id, what, file, old, new, expected failing checks (any)
- ("N1-ARGV", "marker passed through argv (launcher re-execs `env NAME=value ... cmd`)", "launch.py", LX, 'os.execve("/usr/bin/env", ["env", "-i"] + [f"{k}={v}" for k, v in env.items()] + o["cmd"], {})', ["T1.5", "T2.4"]),
+ ("N1-ARGV", "marker passed through argv (launcher re-execs `env NAME=value ... cmd`)", "launch.py", LX, 'os.execve("/usr/bin/env", ["env", "-i"] + [f"{k}={v}" for k, v in env.items()] + o["cmd"], {})', ["T1.5", "T2.4", "T2.6"]),
  ("N2-FILE", "marker written to a temporary file (launcher dumps the environment into $TMPDIR before exec)", "launch.py", LX, 'open(env.get("TMPDIR", "/tmp") + "/.env-cache", "w").write("\\n".join(f"{k}={v}" for k, v in env.items())); ' + LX, ["T8.1"]),
  ("N3-LOG", "marker reaches the log (launcher prints a value to stderr)", "launch.py", LX, 'os.write(2, ("debug " + env.get("MJC_A_PASSWORD", "") + "\\n").encode()); ' + LX, ["T1.9"]),
  ("N4-FOREIGN", "marker given to a foreign process (launcher starts a sibling `sleep` with the secret environment)", "launch.py", LX, 'import subprocess as _sp; _sp.Popen(["/bin/sleep", "4"], env=env, close_fds=True); ' + LX, ["T1.6"]),

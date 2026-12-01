@@ -57,6 +57,7 @@ jobs:
           echo "${LOCK_SHA256}  $RUNNER_TEMP/in/pkg/runner/package-lock.json" | sha256sum -c -
 
       - name: 3 install runner, tools and test stand-ins exactly as the accepted workflow does (no secrets)
+        id: install
         run: |
           set -euo pipefail
           cp -a "$RUNNER_TEMP/in/pkg/runner" "$RUNNER_TEMP/runner"
@@ -78,6 +79,8 @@ jobs:
           chmod 0755 "$RUNNER_TEMP" "$RUNNER_TEMP/src" "$T" "$T"/*.sh
           command -v strace >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq strace; }
           strace -V | head -1
+          command -v bpftrace >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq bpftrace; } || echo "bpftrace could not be installed (T2.5/T2.6 will report NOT RUN)"
+          command -v bpftrace >/dev/null && bpftrace --version || true
           node --test /opt/mjc/tools/leak-scan.test.mjs /opt/mjc/tools/policy.test.mjs 2>&1 | grep -E '^# (tests|pass|fail)'
 
       - name: 4 POSITIVE transport test (pipe -> sandbox-run.sh -> inner.sh -> launch.py) with a root /proc observer
@@ -89,6 +92,7 @@ jobs:
           sudo cat "$RUNNER_TEMP/r/observer-T1.json" "$RUNNER_TEMP/r/observer-T8.json"
 
       - name: 5 NEGATIVE controls (16 planted defects; each must be detected)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           set -euo pipefail
           sudo env "PATH=$PATH" "RUNNER_TEMP=$RUNNER_TEMP" unshare --mount --propagation private python3 "$RUNNER_TEMP/src/test-5297/mutations_5297.py" "$RUNNER_TEMP/in/tools-x/tools" "$RUNNER_TEMP/r" | tee "$RUNNER_TEMP/r/negative.txt"
@@ -96,14 +100,15 @@ jobs:
           (cd /opt/mjc/tools && sha256sum -c --quiet SHA256SUMS) && echo "tools manifest OK after the mutation run"
 
       - name: 6 final leak sweep of the runner (files, step outputs, summary) - prints counts only
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           set -euo pipefail
           sudo env "PATH=$PATH" "RUNNER_TEMP=$RUNNER_TEMP" python3 "$RUNNER_TEMP/src/test-5297/final_sweep.py" | tee "$RUNNER_TEMP/r/sweep.txt"
           {
             echo "## MJC Phase 5.29.7 - secret-transport smoke test (FAKE markers)"
             echo '```'
-            grep -E "passed, [0-9]+ failed" "$RUNNER_TEMP/r/positive.txt" | sed 's/^/positive: /'
-            grep -E "negative controls detected" "$RUNNER_TEMP/r/negative.txt" | sed 's/^/negative: /'
+            grep -E "passed, [0-9]+ failed" "$RUNNER_TEMP/r/positive.txt" | sed 's/^/positive: /' || echo "positive: no result line"
+            grep -E "negative controls detected" "$RUNNER_TEMP/r/negative.txt" | sed 's/^/negative: /' || echo "negative: no result line"
             cat "$RUNNER_TEMP/r/sweep.txt"
             echo '```'
           } > "$RUNNER_TEMP/summary.md"
