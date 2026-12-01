@@ -1,0 +1,116 @@
+# MJC Phase 5.29.7 - secret-transport smoke test on a GitHub-hosted runner (TEST BRANCH ONLY; FAKE markers; no repository secret is referenced).
+# Runs only on pushes to the isolated test branch. It never starts the real harness, never contacts Supabase and references no repository secret.
+name: mjc-5297-transport-smoke
+on:
+  push:
+    branches: [test/mjc-5297-transport-smoke]
+permissions:
+  contents: read
+concurrency:
+  group: mjc-5297-transport-smoke
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ACCEPTED_COMMIT: 548c5f3dd2027af9480d0abe860da6c026240ccf
+      RUNNER_ZIP_SHA256: "b6cbd029fd650019263bf7409ada54c06fe02eddd0a908fc29b60f3c30c5e0d7"
+      TOOLS_ZIP_SHA256: "b931bcdabd81bb6cc9fad3607de024501ccd453d7a283bec21756bbd94ded78e"
+      LOCK_SHA256: "f3e21750f85e81d62a9a93a8ef3dcc73cee4487b9a8baee999074a9ff503083f"
+    steps:
+      - name: 1 fetch this commit and the accepted commit with git (token passed via env, never in the script text)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraheader
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}" "${ACCEPTED_COMMIT}"
+          git checkout -q "${GITHUB_SHA}"
+          echo "test commit: ${GITHUB_SHA}"
+          for p in .github/workflows/mjc-preview-part1.yml MJC-PHASE-5.26.12-evidence.zip mjc-5291-tools.zip; do
+            a="$(git rev-parse "${ACCEPTED_COMMIT}:$p")"; b="$(git rev-parse "${GITHUB_SHA}:$p")"
+            [ "$a" = "$b" ] && echo "identical to the accepted commit: $p ($a)" || { echo "DIFFERS from the accepted commit: $p"; exit 1; }
+          done
+          echo "runner: ImageOS=${ImageOS:-?} ImageVersion=${ImageVersion:-?} kernel=$(uname -r)"; grep PRETTY_NAME /etc/os-release
+
+      - name: 2 verify pinned inputs
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          echo "${RUNNER_ZIP_SHA256}  MJC-PHASE-5.26.12-evidence.zip" | sha256sum -c -
+          echo "${TOOLS_ZIP_SHA256}  mjc-5291-tools.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/in/pkg" "$RUNNER_TEMP/in/tools-x"
+          unzip -q MJC-PHASE-5.26.12-evidence.zip -d "$RUNNER_TEMP/in/pkg"
+          unzip -q mjc-5291-tools.zip -d "$RUNNER_TEMP/in/tools-x"
+          (cd "$RUNNER_TEMP/in/pkg" && sha256sum -c --quiet SHA256SUMS) && echo "runner package manifest OK"
+          (cd "$RUNNER_TEMP/in/tools-x/tools" && sha256sum -c --quiet SHA256SUMS) && echo "tools manifest OK"
+          echo "${LOCK_SHA256}  $RUNNER_TEMP/in/pkg/runner/package-lock.json" | sha256sum -c -
+
+      - name: 3 install runner, tools and test stand-ins exactly as the accepted workflow does (no secrets)
+        run: |
+          set -euo pipefail
+          cp -a "$RUNNER_TEMP/in/pkg/runner" "$RUNNER_TEMP/runner"
+          cd "$RUNNER_TEMP/runner"
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run typecheck
+          npm run test:unit
+          sudo install -d -m 0755 /opt/mjc
+          sudo cp -a "$RUNNER_TEMP/runner" /opt/mjc/runner
+          sudo cp -a "$RUNNER_TEMP/in/tools-x/tools" /opt/mjc/tools
+          T="$RUNNER_TEMP/src/test-5297"
+          sudo install -d -m 0755 /opt/mjc/rehearsal /opt/mjc/smoke
+          sudo cp "$T/probe.mjs" "$T/leaker.mjs" /opt/mjc/rehearsal/
+          sudo cp "$T/auth-smoke.mts" /opt/mjc/smoke/
+          sudo ln -s /opt/mjc/runner/node_modules /opt/mjc/smoke/node_modules
+          sudo chown -R root:root /opt/mjc
+          sudo chmod -R go-w /opt/mjc
+          sudo chmod 0755 /opt/mjc/tools/sandbox-run.sh /opt/mjc/tools/inner.sh /opt/mjc/tools/make-certs.sh
+          chmod 0755 "$RUNNER_TEMP" "$RUNNER_TEMP/src" "$T" "$T"/*.sh
+          command -v strace >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq strace; }
+          strace -V | head -1
+          node --test /opt/mjc/tools/leak-scan.test.mjs /opt/mjc/tools/policy.test.mjs 2>&1 | grep -E '^# (tests|pass|fail)'
+
+      - name: 4 POSITIVE transport test (pipe -> sandbox-run.sh -> inner.sh -> launch.py) with a root /proc observer
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r"
+          sudo env "PATH=$PATH" "RUNNER_TEMP=$RUNNER_TEMP" "MJC_RESULTS=$RUNNER_TEMP/r" unshare --mount --propagation private python3 "$RUNNER_TEMP/src/test-5297/smoke_5297.py" | tee "$RUNNER_TEMP/r/positive.txt"
+          echo "--- observer summaries (process identities only):"
+          sudo cat "$RUNNER_TEMP/r/observer-T1.json" "$RUNNER_TEMP/r/observer-T8.json"
+
+      - name: 5 NEGATIVE controls (16 planted defects; each must be detected)
+        run: |
+          set -euo pipefail
+          sudo env "PATH=$PATH" "RUNNER_TEMP=$RUNNER_TEMP" unshare --mount --propagation private python3 "$RUNNER_TEMP/src/test-5297/mutations_5297.py" "$RUNNER_TEMP/in/tools-x/tools" "$RUNNER_TEMP/r" | tee "$RUNNER_TEMP/r/negative.txt"
+          echo "--- tools restored to the verified bundle:"
+          (cd /opt/mjc/tools && sha256sum -c --quiet SHA256SUMS) && echo "tools manifest OK after the mutation run"
+
+      - name: 6 final leak sweep of the runner (files, step outputs, summary) - prints counts only
+        run: |
+          set -euo pipefail
+          sudo env "PATH=$PATH" "RUNNER_TEMP=$RUNNER_TEMP" python3 "$RUNNER_TEMP/src/test-5297/final_sweep.py" | tee "$RUNNER_TEMP/r/sweep.txt"
+          {
+            echo "## MJC Phase 5.29.7 - secret-transport smoke test (FAKE markers)"
+            echo '```'
+            grep -E "passed, [0-9]+ failed" "$RUNNER_TEMP/r/positive.txt" | sed 's/^/positive: /'
+            grep -E "negative controls detected" "$RUNNER_TEMP/r/negative.txt" | sed 's/^/negative: /'
+            cat "$RUNNER_TEMP/r/sweep.txt"
+            echo '```'
+          } > "$RUNNER_TEMP/summary.md"
+          sudo env "PATH=$PATH" python3 "$RUNNER_TEMP/src/test-5297/final_sweep.py" --file "$RUNNER_TEMP/summary.md"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 7 cleanup
+        if: always()
+        run: |
+          sudo rm -rf /run/mjc /run/mjc-ttest "$RUNNER_TEMP/src" "$RUNNER_TEMP/in" "$RUNNER_TEMP/runner" "$RUNNER_TEMP/r" || true
