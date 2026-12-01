@@ -108,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo env "PATH=$PATH" "RUNNER_TEMP=$RUNNER_TEMP" python3 "$RUNNER_TEMP/src/test-5299/final_sweep_5299.py" | tee "$RUNNER_TEMP/sweep.txt"
-          { echo "## MJC Phase 5.29.9 - libbpf exec argv detector"; echo '```'; sudo cat "$RUNNER_TEMP"/r/run.log 2>/dev/null | grep -E "PASS;|^(PASS|FAIL|NOT RUN|NOT VALID|STOP)" | cut -c1-160; cat "$RUNNER_TEMP/sweep.txt"; echo '```'; } > "$RUNNER_TEMP/summary.md"
+          { echo "## MJC Phase 5.29.9 - libbpf exec argv detector"; echo '```'; sudo cat "$RUNNER_TEMP"/r/run.log 2>/dev/null | grep -E "PASS |^(PASS|FAIL|NOT |USABLE|STOP)" | cut -c1-160; cat "$RUNNER_TEMP/sweep.txt"; echo '```'; } > "$RUNNER_TEMP/summary.md"
           sudo env "PATH=$PATH" python3 "$RUNNER_TEMP/src/test-5299/final_sweep_5299.py" --file "$RUNNER_TEMP/summary.md"
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
           if [ -d "$RUNNER_TEMP/r" ]; then

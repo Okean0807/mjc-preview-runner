@@ -9,7 +9,7 @@
 #define MAX_ENTER_ARGS (1 << 18)   /* argv pointer scan limit at syscall entry; reaching it sets argc_trunc */
 #define PATHLEN 256
 
-enum rec_type { R_EXEC = 1, R_CHUNK = 2, R_END = 3, R_FAIL = 4, R_ANOM = 5, R_COUNTERS = 6 };
+enum rec_type { R_EXEC = 1, R_CHUNK = 2, R_END = 3, R_FAIL = 4, R_ANOM = 5, R_COUNTERS = 6, R_PROGSTAT = 7 };
 enum sc_type { SC_EXECVE = 0, SC_EXECVEAT = 1, SC_NONE = 9 };
 enum anom_kind { A_OVERWRITE = 1, A_EXIT0_PENDING = 2, A_STALE_AT_EXIT = 3, A_MAP_FULL = 4, A_EXIT_FAIL_NOPEND = 5 };
 /* test-only fault injection, selected by the loader (--fault) for ONE cgroup (--fault-cgid); default F_NONE */
@@ -83,6 +83,12 @@ struct rec_anom {
 	__u64 seq, cgid, ts;
 	__u32 tid, sc;
 	__s64 aux;
+};
+
+struct rec_progstat {              /* per BPF program, from bpf_prog_info with BPF_ENABLE_STATS held by the loader */
+	__u32 type, idx;
+	char name[48];
+	__u64 run_cnt, run_time_ns, recursion_misses;
 };
 
 struct cfg {

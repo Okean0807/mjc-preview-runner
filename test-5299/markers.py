@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MJC Phase 5.29.9 - fake marker scheme and exact matcher (no marker literal exists in any file; markers are assembled at runtime).
 
-Generated markers have a FIXED width and a terminator:  FAKE_ARGV_MARKER_5299_<seed 8 hex>_K<k 4 digits>_Z   (38 bytes)
+Generated markers have a FIXED width and a terminator: family prefix (see family_prefix()) + seed (8 hex) + "_K" + k (4 digits) + "_Z" (38 bytes)
 so marker k can never be a substring of marker j != k (the 5.29.8 defect: "_1" inside "_11").
 The matcher (a) refuses marker sets in which any marker is a substring of another, (b) reports every occurrence as
 (arg index, byte offset), and (c) reports FRAGMENTS: occurrences of a family prefix that do not complete to a known marker

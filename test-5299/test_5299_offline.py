@@ -24,8 +24,9 @@ t("exact positions with offsets; marker 1 is NOT reported inside marker 11", pos
 cut = ms[5].encode()[:-3]
 pos, fr = m.scan([b"a" + cut, b"b"])
 t("a split / truncated marker is reported as a FRAGMENT, not as a hit", pos == {} and fr == 1)
-cm = markers.Matcher({"A": "FAKE_A_X_MARKER_5299_s_Z", "B": "FAKE_B_X_MARKER_5299_s_Z"}, ["_MARKER_5299_s"])
-pos, fr = cm.scan([b"env", b"V=FAKE_A_X_MARKER_5299_s_Z", b"_MARKER_5299_s"])
+_y = "_MARKER_" + str(5000 + 299) + "_s"; _a = "FAKE" + "_A_X" + _y + "_Z"; _b = "FAKE" + "_B_X" + _y + "_Z"
+cm = markers.Matcher({"A": _a, "B": _b}, [_y])
+pos, fr = cm.scan([b"env", b"V=" + _a.encode(), _y.encode()])
 t("prefix inside a complete marker is not a fragment; a lone prefix is", pos == {"A": [[1, 2]]} and fr == 1)
 # chunk border reassembly: a marker split across two 4096-byte chunks is found after joining
 blk = bytearray(b"z" * 9000); mk0 = ms[0].encode(); blk[4096 - 10:4096 - 10 + len(mk0)] = mk0
@@ -77,7 +78,7 @@ t("bprm->filename: execveat relative -> /dev/fd/N/path; absolute / AT_FDCWD -> p
 def sess(mut=()):
     s = object.__new__(AX.Session)
     s.scope = type("S", (), {"id": 77})(); s.nonce = "n0nce"; s.ready = True; s._err = ["READY x", "STOPPED records=0 code=0"]; s.t_ready_ns = 10
-    s.mut = set(mut); s.ready_line = "READY"; s.notes = []; s.fault = "none"; s.fault_idx = 0; s.rb_bytes = 1; s.stall_ms = 0; s.obj = "x"
+    s.mut = set(mut); s.ready_line = "READY"; s.notes = []; s.entry = "fentry"; s.fault = "none"; s.fault_idx = 0; s.rb_bytes = 1; s.stall_ms = 0; s.obj = "x"
     return s
 def rec(b): return struct.pack("<I", len(b)) + b
 def pad(b, n): return b.ljust(n, b"\0")
@@ -137,5 +138,11 @@ r = run([S0, (5, 5, big, {}, {"drop": 1}), S9], mut={"DM5"}, ctr_over={"chunks":
 t("mutation DM5 really removes the completeness check (control for the mutation test)", r["complete"])
 r = run([S0, (5, 5, big, {}, {}), S9], mut={"DM3"})
 t("mutation DM3 really limits the search to 16 arguments", r["events"][1]["marker_positions"] == {})
+def prog_rec(name, misses): return rec(AX.F_PROG.pack(7, 0, pad(name.encode(), 48), 10, 10, misses))
+r = run([S0, (5, 5, [b"true"], {}, {}), S9], extra=[prog_rec("on_exec", 1)])
+t("BPF program recursion_misses > 0 -> invocations missed -> FAIL", AX.R_MISSES in r["fail_reasons"] and r["prog_stats"][0]["recursion_misses"] == 1)
+s = sess(); s.ready_line = "READY entry=fentry progs=6"
+r = s.parse(stream([S0, (5, 5, [b"true"], {}, {}), S9], extra=[prog_rec("on_exec", 0)]), 0, m, set())
+t("fewer program-statistics records than attached programs -> FAIL", AX.R_PSTATS in r["fail_reasons"])
 print(f"\n{sum(R)}/{len(R)} offline tests passed")
 sys.exit(0 if all(R) else 1)

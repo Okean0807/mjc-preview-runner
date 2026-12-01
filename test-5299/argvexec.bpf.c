@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 /* MJC Phase 5.29.9 - exec argv detector, BPF side (libbpf CO-RE, no vmlinux.h: only the fields used are declared, relocated by BTF).
  *
- *  tracepoint/syscalls/sys_enter_execve[at] : store {seq, syscall type, dirfd, flags, filename, argc at entry, read results} in
- *                                              map `pending` keyed by the calling TID (overwrite of a live entry = anomaly)
+ *  syscall entry of execve / execveat        : store {seq, syscall type, dirfd, flags, filename, argc at entry, read results} in
+ *                                              map `pending` keyed by the calling TID (overwrite of a live entry = anomaly).
+ *                                              Three interchangeable entry/exit mechanisms; the loader enables exactly one (--entry):
+ *                                              tp (tracepoint/syscalls/sys_{enter,exit}_execve[at]), rawtp (raw_tracepoint/sys_{enter,exit}),
+ *                                              fentry (fentry/fexit __x64_sys_execve[at]).
  *  tp_btf/sched_process_exec(p, old_pid, bprm): look the entry up by old_pid (the TID that called exec - independent of the CPU and
  *                                              of ring-buffer ordering), emit R_EXEC + every argv chunk of mm->arg_start..arg_end
  *                                              (rc of EVERY bpf_probe_read_user recorded) + R_END; delete the entry
- *  tracepoint/syscalls/sys_exit_execve[at]  : entry still pending -> exec failed (R_FAIL with ret) or, if ret == 0, anomaly; delete
+ *  syscall exit of execve / execveat         : entry still pending -> exec failed (R_FAIL with ret) or, if ret == 0, anomaly; delete
  *  tp_btf/sched_process_exit                : entry still pending at task exit -> anomaly (stale), delete (no TID reuse mixing)
  *  every ring-buffer reserve failure increments C_RB_DROP (loss is counted, never silent).
  *
@@ -23,6 +26,7 @@ char LICENSE[] SEC("license") = "GPL";
 struct mm_struct { unsigned long arg_start; unsigned long arg_end; } __attribute__((preserve_access_index));
 struct task_struct { struct mm_struct *mm; int pid; int tgid; } __attribute__((preserve_access_index));
 struct linux_binprm { int argc; const char *filename; const char *interp; } __attribute__((preserve_access_index));
+struct pt_regs { unsigned long r8, r10, dx, si, di, orig_ax; } __attribute__((preserve_access_index));
 
 /* syscall trace event layout (verified against .../events/syscalls/sys_{enter,exit}_execve/format in the preflight step) */
 struct sys_enter_ctx { __u64 common; __s64 nr; __u64 args[6]; };
@@ -94,7 +98,7 @@ static long cnt_cb(__u64 i, void *vc)
 	return 0;
 }
 
-static __always_inline int on_enter(struct sys_enter_ctx *ctx, __u32 sc)
+static __always_inline int on_enter(__u32 sc, __s32 dirfd, __u64 fname, __u64 argv, __s32 flags)
 {
 	struct cfg *c = getcfg();
 	if (c && c->fault == F_MUTE)
@@ -110,22 +114,12 @@ static __always_inline int on_enter(struct sys_enter_ctx *ctx, __u32 sc)
 	struct pend *p = bpf_map_lookup_elem(&scratch, &z);
 	if (!p)
 		return 0;
-	__u64 fname, argv;
 	p->seq = next_seq();
 	p->ts = bpf_ktime_get_ns();
 	p->cgid = cg;
 	p->sc = sc;
-	if (sc == SC_EXECVE) {
-		fname = ctx->args[0];
-		argv = ctx->args[1];
-		p->dirfd = -100;
-		p->flags = 0;
-	} else {
-		p->dirfd = (__s32)ctx->args[0];
-		fname = ctx->args[1];
-		argv = ctx->args[2];
-		p->flags = (__s32)ctx->args[4];
-	}
+	p->dirfd = dirfd;
+	p->flags = flags;
 	p->fname_rc = bpf_probe_read_user_str(p->fname, sizeof(p->fname), (const void *)fname);
 	if (p->fname_rc < 0)
 		inc(C_READ_ERR_ENTER);
@@ -151,30 +145,13 @@ static __always_inline int on_enter(struct sys_enter_ctx *ctx, __u32 sc)
 	return 0;
 }
 
-SEC("tracepoint/syscalls/sys_enter_execve")
-int enter_execve(struct sys_enter_ctx *ctx)
-{
-	return on_enter(ctx, SC_EXECVE);
-}
-
-SEC("tracepoint/syscalls/sys_enter_execveat")
-int enter_execveat(struct sys_enter_ctx *ctx)
-{
-#ifdef MUT_NO_EXECVEAT
-	return 0;
-#else
-	return on_enter(ctx, SC_EXECVEAT);
-#endif
-}
-
-static __always_inline int on_exit(struct sys_exit_ctx *ctx, __u32 sc)
+static __always_inline int on_exit(__u32 sc, __s64 ret)
 {
 	struct cfg *c = getcfg();
 	if (c && c->fault == F_MUTE)
 		return 0;
 	__u32 tid = (__u32)bpf_get_current_pid_tgid();
 	__u64 cg = bpf_get_current_cgroup_id();
-	__s64 ret = ctx->ret;
 	struct pend *p = bpf_map_lookup_elem(&pending, &tid);
 	if (!p) {
 		if (ret < 0) {            /* failed exec whose entry was never recorded (started before attach, or F_NOPEND) */
@@ -213,16 +190,91 @@ static __always_inline int on_exit(struct sys_exit_ctx *ctx, __u32 sc)
 	return 0;
 }
 
-SEC("tracepoint/syscalls/sys_exit_execve")
-int exit_execve(struct sys_exit_ctx *ctx)
+/* ---- syscall entry/exit, mechanism 1: syscall trace events (tracepoint/syscalls/...) ---- */
+SEC("tracepoint/syscalls/sys_enter_execve")
+int tp_enter_execve(struct sys_enter_ctx *ctx)
 {
-	return on_exit(ctx, SC_EXECVE);
+	return on_enter(SC_EXECVE, -100, ctx->args[0], ctx->args[1], 0);
+}
+
+SEC("tracepoint/syscalls/sys_enter_execveat")
+int tp_enter_execveat(struct sys_enter_ctx *ctx)
+{
+#ifdef MUT_NO_EXECVEAT
+	return 0;
+#else
+	return on_enter(SC_EXECVEAT, (__s32)ctx->args[0], ctx->args[1], ctx->args[2], (__s32)ctx->args[4]);
+#endif
+}
+
+SEC("tracepoint/syscalls/sys_exit_execve")
+int tp_exit_execve(struct sys_exit_ctx *ctx)
+{
+	return on_exit(SC_EXECVE, ctx->ret);
 }
 
 SEC("tracepoint/syscalls/sys_exit_execveat")
-int exit_execveat(struct sys_exit_ctx *ctx)
+int tp_exit_execveat(struct sys_exit_ctx *ctx)
 {
-	return on_exit(ctx, SC_EXECVEAT);
+	return on_exit(SC_EXECVEAT, ctx->ret);
+}
+
+/* ---- mechanism 2: raw tracepoints sys_enter / sys_exit (x86_64 syscall numbers 59 execve, 322 execveat) ---- */
+#define NR_EXECVE 59
+#define NR_EXECVEAT 322
+SEC("raw_tracepoint/sys_enter")
+int raw_enter(struct bpf_raw_tracepoint_args *ctx)
+{
+	long id = (long)ctx->args[1];
+	if (id != NR_EXECVE && id != NR_EXECVEAT)
+		return 0;
+	struct pt_regs *regs = (struct pt_regs *)ctx->args[0];
+	if (id == NR_EXECVE)
+		return on_enter(SC_EXECVE, -100, BPF_CORE_READ(regs, di), BPF_CORE_READ(regs, si), 0);
+#ifdef MUT_NO_EXECVEAT
+	return 0;
+#else
+	return on_enter(SC_EXECVEAT, (__s32)BPF_CORE_READ(regs, di), BPF_CORE_READ(regs, si), BPF_CORE_READ(regs, dx), (__s32)BPF_CORE_READ(regs, r8));
+#endif
+}
+
+SEC("raw_tracepoint/sys_exit")
+int raw_exit(struct bpf_raw_tracepoint_args *ctx)
+{
+	struct pt_regs *regs = (struct pt_regs *)ctx->args[0];
+	long id = (long)BPF_CORE_READ(regs, orig_ax);
+	if (id != NR_EXECVE && id != NR_EXECVEAT)
+		return 0;
+	return on_exit(id == NR_EXECVE ? SC_EXECVE : SC_EXECVEAT, (__s64)ctx->args[1]);
+}
+
+/* ---- mechanism 3: fentry / fexit on the x86_64 syscall entry functions (BPF trampoline, no trace event involved) ---- */
+SEC("fentry/__x64_sys_execve")
+int BPF_PROG(fe_execve, const struct pt_regs *regs)
+{
+	return on_enter(SC_EXECVE, -100, BPF_CORE_READ(regs, di), BPF_CORE_READ(regs, si), 0);
+}
+
+SEC("fentry/__x64_sys_execveat")
+int BPF_PROG(fe_execveat, const struct pt_regs *regs)
+{
+#ifdef MUT_NO_EXECVEAT
+	return 0;
+#else
+	return on_enter(SC_EXECVEAT, (__s32)BPF_CORE_READ(regs, di), BPF_CORE_READ(regs, si), BPF_CORE_READ(regs, dx), (__s32)BPF_CORE_READ(regs, r8));
+#endif
+}
+
+SEC("fexit/__x64_sys_execve")
+int BPF_PROG(fx_execve, const struct pt_regs *regs, long ret)
+{
+	return on_exit(SC_EXECVE, ret);
+}
+
+SEC("fexit/__x64_sys_execveat")
+int BPF_PROG(fx_execveat, const struct pt_regs *regs, long ret)
+{
+	return on_exit(SC_EXECVEAT, ret);
 }
 
 struct chunk_ctx { __u64 start, len, seq; __u32 tid, errors, drops, emitted, fault, fidx; };

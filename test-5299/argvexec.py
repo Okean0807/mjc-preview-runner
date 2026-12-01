@@ -17,9 +17,12 @@ F_CHUNK = struct.Struct("<2IQIiII")
 F_END = struct.Struct("<2IQ4I")
 F_FAIL = struct.Struct("<2I3QIiIi3iI256s")
 F_ANOM = struct.Struct("<2I3Q2Iq")
+F_PROG = struct.Struct("<2I48s3Q")
 NCTR = 16
 F_CTR = struct.Struct("<2IQ%dQ" % NCTR)
-SIZES = {"exec": F_EXEC.size, "chunk": F_CHUNK.size + CHUNK, "end": F_END.size, "fail": F_FAIL.size, "anom": F_ANOM.size}
+SIZES = {"exec": F_EXEC.size, "chunk": F_CHUNK.size + CHUNK, "end": F_END.size, "fail": F_FAIL.size, "anom": F_ANOM.size, "progstat": F_PROG.size}
+ENTRIES = ("fentry", "rawtp", "tp")
+DEFAULT_ENTRY = "fentry"
 CTR = ["enter", "exec", "unmatched", "failed", "rb_drop", "read_err_argv", "read_err_enter", "oversize", "overwrite", "stale",
        "exit0_pending", "map_full", "chunks", "faults", "exit_fail_nopend", "ends"]
 ANOM = {1: "overwrite", 2: "exit0_pending", 3: "stale_at_exit", 4: "map_full", 5: "exit_fail_nopend"}
@@ -43,8 +46,10 @@ R_ENTRY_READ = "syscall-entry read error in scope"
 R_OUT = "unexplained unmatched exec / anomaly outside scope"
 R_MAPFULL = "pending map full"
 R_NOEV = "no events observed"
+R_MISSES = "BPF program invocations missed (recursion_misses)"
+R_PSTATS = "BPF program statistics missing"
 REASONS = [R_NOT_READY, R_EXIT, R_ERRTXT, R_NO_CTR, R_MALFORMED, R_LOSS, R_READ, R_CONSIST, R_START, R_END, R_INCOMPLETE,
-           R_INCOMPLETE_OUT, R_UNMATCHED, R_ANOM, R_ENTRY_READ, R_OUT, R_MAPFULL, R_NOEV]
+           R_INCOMPLETE_OUT, R_UNMATCHED, R_ANOM, R_ENTRY_READ, R_OUT, R_MAPFULL, R_NOEV, R_MISSES, R_PSTATS]
 
 def _s(b): return b.split(b"\0", 1)[0]
 
@@ -68,7 +73,8 @@ class Scope:
 
 class Session:
     def __init__(self, build, obj="argvexec.bpf.o", loader=None, rb_bytes=1 << 26, fault="none", fault_idx=0, stall_ms=0,
-                 run_as=None, mut=()):
+                 run_as=None, mut=(), entry=None):
+        self.entry = entry or DEFAULT_ENTRY
         self.build = build
         self.obj = obj if os.path.isabs(obj) else os.path.join(build, obj)
         self.loader = loader or os.path.join(build, "argvexec")
@@ -90,7 +96,7 @@ class Session:
             self._err.append(line.decode("latin1", "replace").rstrip("\n"))
 
     def start(self, skip_start=False, timeout=60):
-        cmd = [self.loader, self.obj, "--rb-bytes", str(self.rb_bytes), "--fault", self.fault, "--fault-cgid", str(self.scope.id),
+        cmd = [self.loader, self.obj, "--entry", self.entry, "--rb-bytes", str(self.rb_bytes), "--fault", self.fault, "--fault-cgid", str(self.scope.id),
                "--fault-idx", str(self.fault_idx), "--stall-ms", str(self.stall_ms)]
         if self.run_as:
             cmd = ["setpriv", f"--reuid={self.run_as}", "--regid=nogroup", "--clear-groups", "--inh-caps=-all", "--bounding-set=-all"] + cmd
@@ -147,7 +153,7 @@ class Session:
     # ---- parsing ----
     def parse(self, raw, rc, matcher, harness_tids):
         mut = self.mut
-        n_exec = n_chunk = n_end = n_fail = n_anom = 0; malformed = 0; counters = None
+        n_exec = n_chunk = n_end = n_fail = n_anom = n_prog = 0; malformed = 0; counters = None; pstats = []
         evs, fails, anoms, orphans = {}, [], [], 0
         off = 0
         while off < len(raw):
@@ -185,6 +191,9 @@ class Session:
             elif t == 5 and ln == SIZES["anom"]:
                 _, kind, seq, cgid, ts, tid, sc, aux = F_ANOM.unpack(d); n_anom += 1
                 anoms.append({"kind": ANOM.get(kind, f"?{kind}"), "seq": seq, "cgid": cgid, "ts": ts, "tid": tid, "syscall": SC.get(sc, f"?{sc}"), "aux": aux})
+            elif t == 7 and ln == SIZES["progstat"]:
+                _, idx, name, run_cnt, run_ns, misses = F_PROG.unpack(d); n_prog += 1
+                pstats.append({"program": _s(name).decode("latin1"), "run_cnt": run_cnt, "run_time_ns": run_ns, "recursion_misses": misses})
             elif t == 6 and ln == F_CTR.size:
                 v = F_CTR.unpack(d); counters = dict(zip(CTR, v[3:])); counters["loader_records"] = v[2]
             else:
@@ -233,7 +242,7 @@ class Session:
             events.append(e)
             del data, ch
         c = counters or {}
-        rx = {"records_exec": n_exec, "records_chunk": n_chunk, "records_end": n_end, "records_fail": n_fail, "records_anom": n_anom,
+        rx = {"records_exec": n_exec, "records_chunk": n_chunk, "records_end": n_end, "records_fail": n_fail, "records_anom": n_anom, "records_progstat": n_prog,
               "orphan_records": orphans, "malformed_records": malformed}
         ins = [e for e in events if e["in_scope"]]
         outs = [e for e in events if not e["in_scope"]]
@@ -266,7 +275,7 @@ class Session:
         if counters is not None and not c.get("rb_drop", 0):
             consist = (c["exec"] == n_exec and c["chunks"] == n_chunk and c["ends"] == n_end and c["failed"] == n_fail
                        and c["overwrite"] + c["exit0_pending"] + c["stale"] + c["map_full"] + c["exit_fail_nopend"] == n_anom
-                       and c["loader_records"] == n_exec + n_chunk + n_end + n_fail + n_anom)
+                       and c["loader_records"] == n_exec + n_chunk + n_end + n_fail + n_anom + n_prog)
             if not consist and "DM5" not in mut: reasons.append(R_CONSIST)
         if not start_seen: reasons.append(R_START)
         if not end_seen: reasons.append(R_END)
@@ -278,10 +287,13 @@ class Session:
         if unexplained: reasons.append(R_OUT)
         if c.get("map_full", 0): reasons.append(R_MAPFULL)
         if not events: reasons.append(R_NOEV)
+        if any(p["recursion_misses"] for p in pstats): reasons.append(R_MISSES)
+        kvr = dict(x.split("=", 1) for x in self.ready_line.split()[1:] if "=" in x)
+        if self.ready and "progs" in kvr and len(pstats) != int(kvr["progs"]): reasons.append(R_PSTATS)
         return {"complete": not reasons, "fail_reasons": reasons, "counters": counters, "records": rx, "stats": stats,
                 "events": events, "failed_attempts": fails, "anomalies": anoms, "out_of_scope_explained": explained,
                 "out_of_scope_unexplained": unexplained, "loader_rc": rc, "loader_stderr": errtxt[-60:], "ready_line": self.ready_line,
-                "notes": self.notes, "scope_cgroup": sid, "fault": self.fault, "fault_idx": self.fault_idx, "rb_bytes": self.rb_bytes,
+                "notes": self.notes, "scope_cgroup": sid, "entry": self.entry, "prog_stats": pstats, "fault": self.fault, "fault_idx": self.fault_idx, "rb_bytes": self.rb_bytes,
                 "stall_ms": self.stall_ms, "obj": os.path.basename(self.obj), "mut": sorted(mut)}
 
 def forget(result):

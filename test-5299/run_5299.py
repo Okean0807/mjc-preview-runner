@@ -43,7 +43,8 @@ def record(cid, kind, expected, verdict, detail):
 def canon(p): return json.dumps(p, sort_keys=True)
 
 def session_summary(r):
-    return {"complete": r["complete"], "fail_reasons": r["fail_reasons"], "counters": r["counters"], "records": r["records"], "stats": r["stats"],
+    return {"complete": r["complete"], "fail_reasons": r["fail_reasons"], "entry": r.get("entry"), "prog_stats": r.get("prog_stats"),
+            "counters": r["counters"], "records": r["records"], "stats": r["stats"],
             "loader_rc": r["loader_rc"], "obj": r["obj"], "mut": r["mut"], "fault": r["fault"], "fault_idx": r["fault_idx"], "rb_bytes": r["rb_bytes"], "stall_ms": r["stall_ms"]}
 
 def save_session(cid, r):
@@ -112,15 +113,15 @@ EXPECT = {
     "P9-BURST-100x32K": ("p9", "100 parallel execs with ~32 KiB argv each (8 chunks), marker at argv[9]", [("execve", {str(i): [[9, 0]]}) for i in range(100)]),
 }
 
-def positive(cid, obj="argvexec.bpf.o", mut=(), rec=True):
+def positive(cid, obj="argvexec.bpf.o", mut=(), rec=True, entry=None):
     mode, what, exp = EXPECT[cid]
-    r, st, rc, sp, probs, _ = traced(GEN + [mode], MATCH, GEN_ENV, sess_kw={"obj": obj, "mut": mut})
+    r, st, rc, sp, probs, _ = traced(GEN + [mode], MATCH, GEN_ENV, sess_kw={"obj": obj, "mut": mut, "entry": entry})
     cv = crossval.compare(r, st, MATCH, launcher_tids=(sp,) if sp else ())
     want = sorted((sc, canon(p)) for sc, p in exp)
     eh, sh, stray = scope_hits(r), strace_hits(st, MATCH), stray_hits(r)
     e_ok, s_ok = eh == want, sh == want
     ok = r["complete"] and e_ok and s_ok and cv["equal"] and rc == 0 and probs == 0 and not stray
-    detail = {"ebpf_detected_as_expected": e_ok, "strace_detected_as_expected": s_ok, "crossval_equal": cv["equal"],
+    detail = {"entry": r.get("entry"), "ebpf_detected_as_expected": e_ok, "strace_detected_as_expected": s_ok, "crossval_equal": cv["equal"],
               "crossval_pairs": cv["pairs"], "crossval_agree": cv["agree"], "crossval_disagreements": len(cv["disagreements"]),
               "only_ebpf": len(cv["only_ebpf"]), "only_strace": len(cv["only_strace"]), "failed_attempt_pairs": cv["failed_attempt_pairs"],
               "generator_rc": rc, "strace_parse_problems": probs, "out_of_scope_marker_hits": len(stray),
@@ -132,6 +133,30 @@ def positive(cid, obj="argvexec.bpf.o", mut=(), rec=True):
         dump(f"crossval/{cid}.json", cv); save_session(cid, r)
     AX.forget(r)
     return ok, detail
+
+# ------------------------------------------------------------------ syscall-entry mechanism calibration (run 1 showed misses)
+CALIB = ["P4-EXECVEAT", "P6-50-SHORT-LIVED", "P7-20-PARALLEL"]
+def calibrate():
+    """A-PRIORI preference order fentry -> rawtp -> tp (AX.ENTRIES). Every mechanism is measured on the same calibration controls;
+    the first one whose controls ALL pass (complete linkage, no misses, strace agreement) is used for everything else.
+    All measurements are reported; nothing is selected silently."""
+    usable, out = [], {}
+    for mech in AX.ENTRIES:
+        res = {c: positive(c, rec=False, entry=mech) for c in CALIB}
+        ok = all(v[0] for v in res.values())
+        out[mech] = {"usable": ok, "controls": {c: {"pass": v[0], "fail_reasons": v[1]["session"]["fail_reasons"], "unmatched_in_scope": v[1]["session"]["stats"]["scope_unmatched"],
+                                                    "counters": v[1]["session"]["counters"], "prog_stats": v[1]["session"]["prog_stats"],
+                                                    "crossval_equal": v[1]["crossval_equal"], "ebpf_detected_as_expected": v[1]["ebpf_detected_as_expected"]} for c, v in res.items()}}
+        RESULTS[f"D-ENTRY-{mech}"] = {"kind": "diagnostic", "expected": f"syscall entry/exit via {mech}: calibration controls {CALIB} pass", "verdict": "USABLE" if ok else "NOT USABLE", "detail": out[mech]}
+        say(f"{'USABLE' if ok else 'NOT USABLE':10s} D-ENTRY-{mech:16s} " + json.dumps({c: (v['pass'], v['unmatched_in_scope'], [(p['program'], p['run_cnt'], p['recursion_misses']) for p in (v['prog_stats'] or [])]) for c, v in out[mech]['controls'].items()})[:1200])
+        if ok: usable.append(mech)
+    sel = usable[0] if usable else None
+    AX.DEFAULT_ENTRY = sel or "fentry"
+    RESULTS["ENTRY-MECHANISM"] = {"kind": "selection", "expected": "at least one syscall entry/exit mechanism links every exec on this kernel",
+                                  "verdict": "PASS" if sel else "FAIL", "detail": {"a_priori_order": list(AX.ENTRIES), "usable": usable, "selected": sel,
+                                  "used_for_all_following_controls": AX.DEFAULT_ENTRY}}
+    say(f"{'PASS' if sel else 'FAIL':10s} ENTRY-MECHANISM          selected={sel} usable={usable} (a-priori order {list(AX.ENTRIES)})")
+    dump("entry-calibration.json", out)
 
 # ------------------------------------------------------------------ negative controls (each proves it exercises its condition)
 def neg_run(sess_kw, mode="p1", skip_start=False, skip_end=False):
@@ -156,12 +181,14 @@ def neg_record(cid, condition, r, validity, extra=None, rec=True):
     AX.forget(r)
     return verdict == "PASS", detail
 
-def zero_counters(c): return c is not None and all(v == 0 for k, v in c.items())
+def zero_counters(c): return c is not None and all(v == 0 for k, v in c.items() if k != "loader_records")   # loader_records counts the program-stat records
 
 def n1(rec=True, obj="argvexec.bpf.o", mut=()):
     r = neg_run({"obj": obj, "mut": mut, "fault": "mute"})
+    ps = {p["program"]: p for p in (r.get("prog_stats") or [])}
     v = {"detector_ready": r["notes"] == [] and r["loader_rc"] == 0, "no_detector_error_output": not r["loader_stderr"],
-         "all_counters_zero_and_no_records": zero_counters(r["counters"]) and sum(r["records"].values()) == 0,
+         "all_counters_zero_and_no_event_records": zero_counters(r["counters"]) and sum(n for k, n in r["records"].items() if k != "records_progstat") == 0,
+         "exec_program_was_invoked_while_muted": ps.get("on_exec", {}).get("run_cnt", 0) > 0,
          "reasons_exactly_no_events_and_sentinels": sorted(r["fail_reasons"]) == sorted([AX.R_START, AX.R_END, AX.R_NOEV])}
     return neg_record("N1-NO-EVENTS", "detector attached but observes no event at all (fault=mute)", r, v, rec=rec)
 
@@ -180,8 +207,9 @@ def n3a(rec=True):
     pre = subprocess.run(["setpriv", "--reuid=nobody", "--regid=nogroup", "--clear-groups", "/usr/bin/test", "-r", f"{d}/argvexec.bpf.o", "-a", "-x", f"{d}/argvexec"]).returncode
     r = neg_run({"obj": f"{d}/argvexec.bpf.o", "loader": f"{d}/argvexec", "run_as": "nobody"})
     t = errtext(r)
-    v = {"precondition_nobody_can_read_object_and_run_loader": pre == 0, "loader_reached_bpf_load_and_failed_there": r["loader_rc"] == 4 and "ERROR: load" in t,
-         "kernel_refused_bpf_EPERM": "Operation not permitted" in t, "not_ready": AX.R_NOT_READY in r["fail_reasons"]}
+    v = {"precondition_nobody_can_read_object_and_run_loader": pre == 0,
+         "first_bpf_syscall_refused_with_EPERM": r["loader_rc"] in (4, 6) and bool(re.search(r"ERROR: (load|enable stats): Operation not permitted", t)),
+         "not_ready": AX.R_NOT_READY in r["fail_reasons"]}
     shutil.rmtree(d, ignore_errors=True)
     return neg_record("N3a-NO-BPF-PRIVILEGE", "eBPF unavailable: loader runs as nobody without capabilities (bpf() -> EPERM)", r, v, rec=rec)
 
@@ -354,10 +382,15 @@ def env_report():
          "btf_vmlinux": os.path.exists("/sys/kernel/btf/vmlinux"), "uid": os.getuid(), "caps": sh("grep -E 'Cap(Eff|Bnd)' /proc/self/status"),
          "unprivileged_bpf_disabled": sh("cat /proc/sys/kernel/unprivileged_bpf_disabled"), "perf_event_paranoid": sh("cat /proc/sys/kernel/perf_event_paranoid"),
          "cgroup2_root": AX.cgroup2_root(), "nproc": os.cpu_count(), "plan": PLAN, "marker_width": W}
-    s = AX.Session(BUILD); s.start(); r = s.stop(MATCH); e["first_session_ready_line"] = s.ready_line; e["first_session_complete"] = r["complete"]
-    e["first_session_fail_reasons"] = r["fail_reasons"]; AX.forget(r)
+    loads = {}
+    for mech in AX.ENTRIES:                                   # does each mechanism load and attach? (linkage is measured by calibrate())
+        s = AX.Session(BUILD, entry=mech); s.start(); r = s.stop(MATCH)
+        loads[mech] = {"ready_line": s.ready_line, "loaded_and_attached": bool(s.ready), "session_fail_reasons": r["fail_reasons"], "prog_stats": r.get("prog_stats"),
+                       "loader_stderr_tail": r["loader_stderr"][-4:]}
+        AX.forget(r)
+    e["entry_mechanisms_load"] = loads
     dump("environment.json", e); say("ENV", json.dumps(e))
-    return r["complete"]
+    return any(v["loaded_and_attached"] for v in loads.values())
 
 # ------------------------------------------------------------------ main
 t0 = time.time()
@@ -369,6 +402,7 @@ if PLAN == "run1" and attached:
     for cid in ("P1-FIRST-ARG", "P2-AFTER-16", "P3-LONG-ARGV-LAST", "P4-EXECVEAT", "P8-CHUNK-BORDERS"): positive(cid)
     n6()
 elif PLAN in ("run2", "local") and attached:
+    say("== syscall entry/exit mechanism calibration =="); calibrate()
     say("== positive controls ==")
     for cid in EXPECT: positive(cid)
     say("== negative controls ==");
@@ -383,7 +417,8 @@ dump("controls.json", RESULTS)
 with open(f"{OUT}/control-matrix.md", "w") as m:
     m.write("| ID | Kind | Expected | Result |\n|---|---|---|---|\n")
     for k, v in RESULTS.items(): m.write(redact(f"| {k} | {v['kind']} | {v['expected']} | {v['verdict']} |\n"))
-bad = [k for k, v in RESULTS.items() if v["verdict"] not in ("PASS",)]
-say(f"\n{len(RESULTS) - len(bad)}/{len(RESULTS)} PASS; not passing: {bad}; elapsed {time.time() - t0:.0f}s")
+bad = [k for k, v in RESULTS.items() if v["kind"] != "diagnostic" and v["verdict"] not in ("PASS",)]
+nd = sum(v["kind"] != "diagnostic" for v in RESULTS.values())
+say(f"\n{nd - len(bad)}/{nd} PASS (diagnostics excluded); not passing: {bad}; elapsed {time.time() - t0:.0f}s")
 open(f"{OUT}/run.log", "w").write("\n".join(LOG) + "\n")
 sys.exit(0 if attached and not bad and RESULTS else 1)

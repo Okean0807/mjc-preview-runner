@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /* MJC Phase 5.29.9 - exec argv detector, user-space loader (libbpf).
- * usage: argvexec OBJ [--rb-bytes N] [--fault none|read|drop|mute|nopend|dupidx --fault-cgid ID --fault-idx K] [--stall-ms MS]
+ * usage: argvexec OBJ --entry tp|rawtp|fentry [--rb-bytes N] [--fault none|read|drop|mute|nopend|dupidx --fault-cgid ID --fault-idx K] [--stall-ms MS]
+ * --entry selects the ONE syscall entry/exit mechanism that is loaded (the other programs are not loaded at all).
+ * BPF_ENABLE_STATS is held for the whole session; per program run_cnt / recursion_misses are reported (R_PROGSTAT) before the counters.
  * Loads OBJ, sets the ring-buffer size and the test-fault config BEFORE attaching, attaches every program, prints one line
  * "READY ..." on stderr, then streams every ring-buffer record to stdout as [u32 length][record] until SIGINT/SIGTERM.
  * On stop: drain, detach, drain again, then append one R_COUNTERS record (per-CPU counters summed) and exit 0.
- * Any failure prints "ERROR: <stage>: <reason>" on stderr and exits non-zero (2 usage, 3 open, 4 load, 5 attach, 6 ringbuf, 7 poll, 8 output).
+ * Any failure prints "ERROR: <stage>: <reason>" on stderr and exits non-zero (2 usage, 3 open, 4 load, 5 attach, 6 ringbuf/stats, 7 poll, 8 output).
  * The record stream contains argv bytes: it is written to a pipe only, never to a file, and is never printed. */
 #include <errno.h>
 #include <signal.h>
@@ -70,6 +72,7 @@ int main(int argc, char **argv)
 	const char *obj_path = argv[1];
 	unsigned long long rb_bytes = 1ULL << 26, fault_cgid = 0;
 	int fault = F_NONE, fault_idx = 0, stall_ms = 0;
+	const char *entry = NULL;
 	for (int i = 2; i < argc; i++) {
 		if (!strcmp(argv[i], "--rb-bytes") && i + 1 < argc)
 			rb_bytes = strtoull(argv[++i], NULL, 0);
@@ -83,12 +86,25 @@ int main(int argc, char **argv)
 			fault_cgid = strtoull(argv[++i], NULL, 0);
 		else if (!strcmp(argv[i], "--fault-idx") && i + 1 < argc)
 			fault_idx = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--entry") && i + 1 < argc)
+			entry = argv[++i];
 		else if (!strcmp(argv[i], "--stall-ms") && i + 1 < argc)
 			stall_ms = atoi(argv[++i]);
 		else {
 			fprintf(stderr, "ERROR: usage: unknown option %s\n", argv[i]);
 			return 2;
 		}
+	}
+	const char *prefix = NULL;
+	if (entry && !strcmp(entry, "tp"))
+		prefix = "tp_";
+	else if (entry && !strcmp(entry, "rawtp"))
+		prefix = "raw_";
+	else if (entry && !strcmp(entry, "fentry"))
+		prefix = "f";
+	if (!prefix) {
+		fprintf(stderr, "ERROR: usage: --entry tp|rawtp|fentry is required\n");
+		return 2;
 	}
 	libbpf_set_print(print_fn);
 	struct sigaction sa = { 0 };
@@ -105,6 +121,18 @@ int main(int argc, char **argv)
 	struct bpf_map *cfgm = bpf_object__find_map_by_name(obj, "cfgm");
 	if (!rbm || !ctrm || !cfgm)
 		die(3, "open (maps missing)", ENOENT);
+	struct bpf_program *prog;
+	int nload = 0;
+	bpf_object__for_each_program(prog, obj) {
+		const char *n = bpf_program__name(prog);
+		int common = !strcmp(n, "on_exec") || !strcmp(n, "on_task_exit");
+		int mine = !strncmp(n, prefix, strlen(prefix)) && (strcmp(prefix, "f") || !strncmp(n, "fe_", 3) || !strncmp(n, "fx_", 3));
+		bpf_program__set_autoload(prog, common || mine);
+		nload += common || mine;
+	}
+	int stats_fd = bpf_enable_stats(BPF_STATS_RUN_TIME);
+	if (stats_fd < 0)
+		die(6, "enable stats", stats_fd);
 	int err = bpf_map__set_max_entries(rbm, (__u32)rb_bytes);
 	if (err)
 		die(3, "set ring buffer size", err);
@@ -119,8 +147,9 @@ int main(int argc, char **argv)
 
 	struct bpf_link *links[16];
 	int nl = 0;
-	struct bpf_program *prog;
 	bpf_object__for_each_program(prog, obj) {
+		if (!bpf_program__autoload(prog))
+			continue;
 		if (nl >= 16)
 			die(5, "attach (too many programs)", E2BIG);
 		struct bpf_link *l = bpf_program__attach(prog);
@@ -135,10 +164,12 @@ int main(int argc, char **argv)
 	if (!rb)
 		die(6, "ring buffer", errno);
 
-	fprintf(stderr, "READY progs=%d rb_bytes=%llu fault=%d fault_idx=%d fault_cgid=%llu stall_ms=%d chunk_bytes=%d max_chunks=%d "
-		"sizes exec=%zu chunk=%zu end=%zu fail=%zu anom=%zu nctr=%d\n",
-		nl, rb_bytes, fault, fault_idx, fault_cgid, stall_ms, CHUNK, MAX_CHUNKS,
-		sizeof(struct rec_exec), sizeof(struct rec_chunk), sizeof(struct rec_end), sizeof(struct rec_fail), sizeof(struct rec_anom), NCTR);
+	if (nl != nload)
+		die(5, "attach (program count)", EINVAL);
+	fprintf(stderr, "READY entry=%s progs=%d rb_bytes=%llu fault=%d fault_idx=%d fault_cgid=%llu stall_ms=%d chunk_bytes=%d max_chunks=%d "
+		"sizes exec=%zu chunk=%zu end=%zu fail=%zu anom=%zu progstat=%zu nctr=%d\n",
+		entry, nl, rb_bytes, fault, fault_idx, fault_cgid, stall_ms, CHUNK, MAX_CHUNKS,
+		sizeof(struct rec_exec), sizeof(struct rec_chunk), sizeof(struct rec_end), sizeof(struct rec_fail), sizeof(struct rec_anom), sizeof(struct rec_progstat), NCTR);
 	fflush(stderr);
 
 	if (stall_ms > 0) {               /* test option (loss control): do not consume for stall_ms */
@@ -166,6 +197,29 @@ int main(int argc, char **argv)
 	while (ring_buffer__consume(rb) > 0)
 		;
 
+	__u32 pi = 0;
+	bpf_object__for_each_program(prog, obj) {
+		if (!bpf_program__autoload(prog))
+			continue;
+		struct bpf_prog_info info;
+		__u32 ilen = sizeof(info);
+		memset(&info, 0, sizeof(info));
+		struct rec_progstat ps;
+		memset(&ps, 0, sizeof(ps));
+		ps.type = R_PROGSTAT;
+		ps.idx = pi++;
+		snprintf(ps.name, sizeof(ps.name), "%s", bpf_program__name(prog));
+		if (bpf_prog_get_info_by_fd(bpf_program__fd(prog), &info, &ilen)) {
+			fprintf(stderr, "ERROR: prog info %s: %s\n", ps.name, strerror(errno));
+			code = code ? code : 6;
+			continue;
+		}
+		ps.run_cnt = info.run_cnt;
+		ps.run_time_ns = info.run_time_ns;
+		ps.recursion_misses = info.recursion_misses;
+		on_rec(NULL, &ps, sizeof(ps));
+	}
+	close(stats_fd);
 	int ncpu = libbpf_num_possible_cpus();
 	if (ncpu <= 0)
 		die(6, "possible cpus", ncpu);
