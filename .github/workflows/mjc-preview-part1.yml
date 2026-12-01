@@ -1,0 +1,156 @@
+# MJC Phase 5.29.1 - hardened remote runner for the accepted Preview C1-C7 harness (REVIEW DRAFT; not committed, not started).
+# Boundary design (details: FINAL-REPORT.md, THREAT-MODEL.md):
+#   * NO third-party actions at all (nothing to pin, nothing to compromise): repository contents are fetched with git, results go to the job summary.
+#   * Secrets exist in exactly ONE step. Install, typecheck, unit tests, scanner tests and the sandbox canary run without any secret.
+#   * The harness (and every npm dependency it loads) runs inside a network namespace that contains ONLY loopback. The single reachable
+#     peer is an egress gateway that speaks TLS for the exact host sqbrwealracpgkkhozii.supabase.co and forwards only the harness's endpoints.
+#   * Everything the sandbox wrote is scanned recursively before ANY of it is shown; a finding discards the output.
+name: mjc-preview-part1
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "test (C1-C7) or recover (remove marked rows of A/B left by an aborted run)"
+        required: true
+        default: test
+        type: choice
+        options: [test, recover]
+      confirm:
+        description: "type exactly RUN-PREVIEW-ONLY"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: mjc-preview-part1
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  part1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUNNER_ZIP_SHA256: "b6cbd029fd650019263bf7409ada54c06fe02eddd0a908fc29b60f3c30c5e0d7"
+      TOOLS_ZIP_SHA256: "b931bcdabd81bb6cc9fad3607de024501ccd453d7a283bec21756bbd94ded78e"
+      LOCK_SHA256: "f3e21750f85e81d62a9a93a8ef3dcc73cee4487b9a8baee999074a9ff503083f"
+      PREVIEW_HOST: sqbrwealracpgkkhozii.supabase.co
+    steps:
+      - name: 1 fetch repository contents with git (no third-party action)
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraheader
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "${{ github.token }}" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD
+          ls -l MJC-PHASE-5.26.12-evidence.zip mjc-5291-tools.zip
+
+      - name: 2 verify pinned inputs (no secrets)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/src"
+          echo "${RUNNER_ZIP_SHA256}  MJC-PHASE-5.26.12-evidence.zip" | sha256sum -c -
+          echo "${TOOLS_ZIP_SHA256}  mjc-5291-tools.zip" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/in/pkg" "$RUNNER_TEMP/in/tools-x"
+          unzip -q MJC-PHASE-5.26.12-evidence.zip -d "$RUNNER_TEMP/in/pkg"
+          unzip -q mjc-5291-tools.zip -d "$RUNNER_TEMP/in/tools-x"
+          (cd "$RUNNER_TEMP/in/pkg" && sha256sum -c SHA256SUMS)
+          (cd "$RUNNER_TEMP/in/tools-x/tools" && sha256sum -c SHA256SUMS)
+          echo "${LOCK_SHA256}  $RUNNER_TEMP/in/pkg/runner/package-lock.json" | sha256sum -c -
+
+      - name: 3 install dependencies from the lockfile, scripts disabled, then typecheck and unit tests (no secrets)
+        run: |
+          set -euo pipefail
+          cp -a "$RUNNER_TEMP/in/pkg/runner" "$RUNNER_TEMP/runner"
+          cd "$RUNNER_TEMP/runner"
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run typecheck
+          npm run test:unit
+          sudo install -d -m 0755 /opt/mjc
+          sudo rm -rf /opt/mjc/runner /opt/mjc/tools
+          sudo cp -a "$RUNNER_TEMP/runner" /opt/mjc/runner
+          sudo cp -a "$RUNNER_TEMP/in/tools-x/tools" /opt/mjc/tools
+          sudo chown -R root:root /opt/mjc
+          sudo chmod -R go-w /opt/mjc
+          sudo chmod 0755 /opt/mjc/tools/sandbox-run.sh /opt/mjc/tools/inner.sh /opt/mjc/tools/make-certs.sh
+
+      - name: 4 scanner and gateway-policy tests (no secrets)
+        run: |
+          set -euo pipefail
+          node --test /opt/mjc/tools/leak-scan.test.mjs /opt/mjc/tools/policy.test.mjs
+
+      - name: 5 sandbox canary - isolation must hold BEFORE any secret is used (no secrets)
+        run: |
+          set -euo pipefail
+          MJC_NODE_BIN="$(command -v node)"
+          export MJC_RUNNER_DIR=/opt/mjc/runner MJC_NODE_BIN
+          sudo --preserve-env=MJC_RUNNER_DIR,MJC_NODE_BIN /opt/mjc/tools/sandbox-run.sh canary | tee "$RUNNER_TEMP/canary.json"
+          # negative control: the same canary WITHOUT the sandbox must FAIL on this runner (proves the canary can detect a missing sandbox)
+          # the redirect target is a file of the runner user in RUNNER_TEMP on purpose (sudo is not meant to write it)
+          # shellcheck disable=SC2024
+          if sudo --preserve-env=MJC_RUNNER_DIR,MJC_NODE_BIN /opt/mjc/tools/sandbox-run.sh control > "$RUNNER_TEMP/canary-control.json" 2>&1; then
+            echo "negative control unexpectedly PASSED - canary is not trustworthy"; exit 1
+          fi
+          echo "negative control failed as required"
+          sudo rm -rf /run/mjc
+
+      - name: 6 run the harness inside the sandbox, scan everything, then (only if clean) publish the report
+        env:
+          MJC_A_EMAIL: ${{ secrets.MJC_A_EMAIL }}
+          MJC_A_PASSWORD: ${{ secrets.MJC_A_PASSWORD }}
+          MJC_B_EMAIL: ${{ secrets.MJC_B_EMAIL }}
+          MJC_B_PASSWORD: ${{ secrets.MJC_B_PASSWORD }}
+          MJC_PREVIEW_KEY: ${{ secrets.MJC_PREVIEW_KEY }}
+          MJC_RUN_MODE: ${{ inputs.mode }}
+          MJC_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set +x
+          set -uo pipefail
+          set +e   # GitHub starts bash with -e: the scan, the discard and the cleanup below must run even when the harness or the launcher fails
+          [ "${MJC_CONFIRM}" = "RUN-PREVIEW-ONLY" ] || { echo "REFUSED: confirmation text"; exit 2; }
+          [[ "${MJC_A_EMAIL}" =~ ^mjc-cas-a-[0-9]{8}-[a-z0-9]{4}@example\.test$ ]] || { echo "REFUSED: e-mail A does not match the template"; exit 2; }
+          [[ "${MJC_B_EMAIL}" =~ ^mjc-cas-b-[0-9]{8}-[a-z0-9]{4}@example\.test$ ]] || { echo "REFUSED: e-mail B does not match the template"; exit 2; }
+          case "${MJC_PREVIEW_KEY}" in sb_secret_*) echo "REFUSED: secret key"; exit 2 ;; esac
+          [ -n "${MJC_A_PASSWORD}" ] && [ -n "${MJC_B_PASSWORD}" ] && [ -n "${MJC_PREVIEW_KEY}" ] || { echo "REFUSED: empty value"; exit 2; }
+          MJC_NODE_BIN="$(command -v node)"
+          export MJC_RUNNER_DIR=/opt/mjc/runner MJC_NODE_BIN
+          # Secret transport: NUL-terminated NAME=value records written by the printf BUILTIN (no process, no argv) into a pipe.
+          # The consumer (sandbox-run.sh -> launch.py, or leak-scan.mjs) reads it from the inherited pipe. Nothing is written to a file,
+          # nothing is preserved through sudo, and `env -u` removes the five variables from the environment of sudo itself.
+          emit_secrets() {
+            printf 'MJC_A_EMAIL=%s\0' "${MJC_A_EMAIL}"
+            printf 'MJC_A_PASSWORD=%s\0' "${MJC_A_PASSWORD}"
+            printf 'MJC_B_EMAIL=%s\0' "${MJC_B_EMAIL}"
+            printf 'MJC_B_PASSWORD=%s\0' "${MJC_B_PASSWORD}"
+            printf 'MJC_PREVIEW_KEY=%s\0' "${MJC_PREVIEW_KEY}"
+          }
+          emit_secrets | env -u MJC_A_EMAIL -u MJC_A_PASSWORD -u MJC_B_EMAIL -u MJC_B_PASSWORD -u MJC_PREVIEW_KEY sudo --preserve-env=MJC_RUNNER_DIR,MJC_NODE_BIN,MJC_RUN_MODE /opt/mjc/tools/sandbox-run.sh harness
+          PS=("${PIPESTATUS[@]}")
+          RC="${PS[1]}"
+          if [ "$RC" -eq 0 ] && [ "${PS[0]}" -ne 0 ]; then RC=7; fi
+          # the scan reads the same exact values from a fresh pipe (never from argv or a file)
+          # the redirect target is a file of the runner user in RUNNER_TEMP on purpose (sudo is not meant to write it)
+          # shellcheck disable=SC2024
+          emit_secrets | env -u MJC_A_EMAIL -u MJC_A_PASSWORD -u MJC_B_EMAIL -u MJC_B_PASSWORD -u MJC_PREVIEW_KEY sudo "$MJC_NODE_BIN" /opt/mjc/tools/leak-scan.mjs --dir /run/mjc/out --secrets-stdin --require-names MJC_A_EMAIL,MJC_A_PASSWORD,MJC_B_EMAIL,MJC_B_PASSWORD,MJC_PREVIEW_KEY > "$RUNNER_TEMP/scan.json"
+          SCAN="${PIPESTATUS[1]}"
+          if [ "$SCAN" -eq 0 ]; then
+            { echo "## MJC Preview Part 1 (C1-C7) - harness exit code ${RC}"; echo "leak scan: CLEAN ($(grep -o '"files_scanned":[0-9]*' "$RUNNER_TEMP/scan.json"))"; echo '```'; sudo cat /run/mjc/out/stdout.txt; echo '```'; echo "stderr (recovery text, if any):"; echo '```'; sudo cat /run/mjc/out/stderr.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "LEAK SCAN DID NOT PASS (exit ${SCAN}: findings or scan error) - sandbox output discarded, nothing is published. Finding classes and file names (names with secrets are shown as hashes):"
+            cat "$RUNNER_TEMP/scan.json"
+          fi
+          sudo rm -rf /run/mjc
+          [ "$SCAN" -eq 0 ] || exit 9
+          exit "$RC"
+
+      - name: 7 cleanup
+        if: always()
+        run: |
+          sudo rm -rf /run/mjc "$RUNNER_TEMP/src" "$RUNNER_TEMP/in" "$RUNNER_TEMP/runner" || true
