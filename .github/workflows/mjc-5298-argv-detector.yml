@@ -88,6 +88,10 @@ jobs:
           echo "cgroup fs: $(stat -fc %T /sys/fs/cgroup)"
           test -f /sys/kernel/btf/vmlinux
 
+      - name: 4b bpftrace feature diagnosis (prints exit status and stderr only, never trace output)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: sudo env "PATH=$PATH" python3 "$RUNNER_TEMP/src/test-5298/diag_5298.py"
+
       - name: 5 offline parser unit tests
         run: python3 "$RUNNER_TEMP/src/test-5298/test_argvtrace_parser.py"
 

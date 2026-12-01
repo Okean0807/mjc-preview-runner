@@ -116,7 +116,7 @@ def negatives():
     # N7: tracing (read) errors must not be hidden - built on the program variant that works on this machine
     probe = argvtrace.Session(); probe.start(); probe.stop(MK)
     used = [n for n in probe.notes if n.startswith("program variant ")]
-    v, c = (used[0].split()[-1].split("/") if used else ("uptr", "256")); c = int(c)
+    v, c = (used[0].split()[2].split("/") if used else ("uptr", "256")); c = int(c)
     bad = argvtrace.program(c, variant=v, mutate=lambda p: p.replace("($start + $off)", "($start + $off + 0x100000000000)"))
     s = argvtrace.Session(prog=bad, chunk=c); s.start(); subprocess.run(GEN + ["p3"], env={"PATH": os.environ["PATH"], "MJC_SEED": SEED}, preexec_fn=s.scope.preexec); r = s.stop(MK)
     record("N7-READ-ERR", "negative", "argv reads from an unmapped address -> detector_errors > 0 or blocks rejected -> FAIL", "PASS" if not r["complete"] and (r["counters"]["detector_errors"] > 0 or r["counters"]["scope_rejected"] > 0) else "FAIL",

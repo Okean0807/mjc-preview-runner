@@ -52,9 +52,19 @@ tracepoint:sched:sched_process_exec
         p = p.replace("buf(uptr((uint8 *)($start + $off))", "buf((uint8 *)($start + $off)").replace("buf(uptr((uint8 *)($end - " + str(chunk) + "))", "buf((uint8 *)($end - " + str(chunk) + ")")
     if variant == "dotargs":
         p = p.replace("args->filename", "args.filename")
+    if variant.startswith("unroll"):   # fallback without a while loop: unroll(N) bounded head chunks (N <= 100)
+        n = min(100, max_chunks)
+        p = p.replace("while ($off + %d < $len && $n < %d) {" % (chunk, max_chunks), "unroll(%d) { if ($off + %d < $len) {" % (n, chunk))
+        p = p.replace("    $n++;\n  }", "    $n++;\n  } }")
+        if variant == "unroll-plain":
+            p = p.replace("buf(uptr((uint8 *)($start + $off))", "buf((uint8 *)($start + $off)").replace("buf(uptr((uint8 *)($end - " + str(chunk) + "))", "buf((uint8 *)($end - " + str(chunk) + ")")
     return mutate(p) if mutate else p
 
-VARIANTS = [("uptr", CHUNK), ("plain", CHUNK), ("dotargs", CHUNK), ("uptr", 128), ("plain", 128), ("uptr", 64)]
+VARIANTS = [("uptr", CHUNK), ("plain", CHUNK), ("uptr", 128), ("plain", 128), ("dotargs", 128), ("unroll", 128), ("unroll-plain", 128), ("uptr", 64), ("unroll", 64)]
+# environment/flag combinations tried for each variant (first: large perf buffer + read-failure warnings)
+ENVSETS = [("pages4096", {"BPFTRACE_PERF_RB_PAGES": "4096", "BPFTRACE_MAX_STRLEN": "1024"}), ("defaults", {})]
+FLAGSETS = [("-kk", ["-kk"]), ("noflags", [])]
+_WORKING = {}   # (variant, chunk, env, flags) that attached in this process; tried first by later sessions
 
 _HEX = re.compile(rb"\\x([0-9a-fA-F]{2})")
 def unescape(b):
@@ -87,7 +97,7 @@ class Session:
         self.rb_pages, self.chunk, self.max_chunks, self.run_as = rb_pages, chunk, max_chunks, run_as
         self.nonce = uuid.uuid4().hex[:12]
         self.scope = Scope()
-        self.notes = []; self.proc = None; self.ready = False
+        self.notes = []; self.proc = None; self.ready = False; self.flags = None
 
     def _sentinel(self, tag):
         p = subprocess.Popen(["/bin/true", f"MJCSENTINEL_{tag}_{self.nonce}"], preexec_fn=self.scope.preexec)
@@ -95,15 +105,19 @@ class Session:
 
     def start(self, timeout=40):
         """attach; tries the program variants in order (only for the built-in program) until the START sentinel is observed"""
-        cands = [(self.prog, self.chunk, "custom")] if self.custom else [(self.prog_factory(v, c), c, f"{v}/{c}") for v, c in VARIANTS]
-        for prog, chunk, name in cands:
+        if self.custom:
+            cands = [(self.prog, self.chunk, "custom", e, f) for e in ENVSETS[:1] for f in FLAGSETS[:1]]
+        else:
+            cands = [(self.prog_factory(v, c), c, f"{v}/{c}", e, f) for (v, c) in VARIANTS for e in ENVSETS for f in FLAGSETS]
+            if _WORKING.get(id(program)): cands.sort(key=lambda x: (x[2], x[3][0], x[4][0]) != _WORKING[id(program)])
+        for prog, chunk, name, (ename, eset), (fname, flags) in cands:
             d = tempfile.mkdtemp(prefix="argvtrace-"); self.dir = d
             self.out, self.err, self.pf = f"{d}/out", f"{d}/err", f"{d}/prog.bt"
             open(self.pf, "w").write(prog); self.prog, self.chunk = prog, chunk
-            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "BPFTRACE_PERF_RB_PAGES": str(self.rb_pages),
-                   "BPFTRACE_STRLEN": "200", "BPFTRACE_MAX_STRLEN": str(max(1024, chunk)), "BPFTRACE_MAX_BUF": str(max(1024, chunk))}
-            cmd = [self.bpftrace, "-kk", "-o", self.out, self.pf]
-            if self.run_as: cmd = ["setpriv", f"--reuid={self.run_as}", f"--regid={self.run_as}", "--clear-groups"] + cmd
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **eset}
+            if self.rb_pages != 4096: env["BPFTRACE_PERF_RB_PAGES"] = str(self.rb_pages)   # explicit request (overflow control)
+            cmd = [self.bpftrace, *flags, "-o", self.out, self.pf]
+            if self.run_as: cmd = ["setpriv", f"--reuid={self.run_as}", "--regid=nogroup", "--clear-groups"] + cmd
             try:
                 self.proc = subprocess.Popen(cmd, env=env, stdout=open(f"{d}/stdout", "wb"), stderr=open(self.err, "wb"))
             except OSError as e:
@@ -117,12 +131,16 @@ class Session:
                     if f"MJCSENTINEL_START_{self.nonce}".encode() in open(self.out, "rb").read(): self.ready = True; break
                 except FileNotFoundError: pass
             if self.ready:
-                self.notes.append(f"program variant {name}"); return True
-            err = open(self.err, "rb").read().decode("latin1", "replace").strip().splitlines()
-            self.notes.append(f"variant {name} not ready: " + (err[0][:160] if err else f"exit={self.proc.poll()}"))
+                self.notes.append(f"program variant {name} env={ename} flags={fname}"); self.flags = fname
+                if name.startswith("unroll"): self.max_chunks = min(100, self.max_chunks)
+                if not self.custom: _WORKING[id(program)] = (name, ename, fname)
+                return True
+            err = [l for l in open(self.err, "rb").read().decode("latin1", "replace").strip().splitlines() if "is deprecated" not in l]
+            self.notes.append(f"variant {name} env={ename} flags={fname} not ready (exit={self.proc.poll()}): " + " | ".join(err)[:400])
             if self.proc.poll() is None: self.proc.kill(); self.proc.wait()
-            if cands[-1][2] != name: shutil.rmtree(d, ignore_errors=True)
+            shutil.rmtree(d, ignore_errors=True)
         self.notes.append("detector not ready (no START sentinel observed)")
+        self.dir = tempfile.mkdtemp(prefix="argvtrace-"); self.err = f"{self.dir}/err"
         return False
 
     def run(self, cmd, env=None, **kw):
@@ -232,6 +250,7 @@ class Session:
                 if re.search(rb"(?i)error|failed|cannot|permission|denied", l): c["detector_errors"] += 1
         if not self.ready: c["detector_errors"] += 1
         c["start_sentinel_seen"], c["end_sentinel_seen"] = start_seen, end_seen
+        c["read_error_reporting"] = getattr(self, "flags", "-kk") == "-kk"
         reasons = []
         if not start_seen: reasons.append("START sentinel not observed")
         if not end_seen: reasons.append("END sentinel not observed")
