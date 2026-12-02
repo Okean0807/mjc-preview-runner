@@ -1,22 +1,32 @@
-# MJC Phase 5.29.1 - hardened remote runner for the accepted Preview C1-C7 harness (REVIEW DRAFT; not committed, not started).
-# Boundary design (details: FINAL-REPORT.md, THREAT-MODEL.md):
-#   * NO third-party actions at all (nothing to pin, nothing to compromise): repository contents are fetched with git, results go to the job summary.
+# MJC Preview Part 1 - hardened remote runner for the Preview CAS harness (C1-C8). Changed in T-18 (decision D-14): H1, H2, H3.
+# Boundary design (details: FINAL-REPORT.md, THREAT-MODEL.md of the 5.29 set; harness changes: T18-CHANGES.md inside the archive):
+#   * NO third-party actions at all: repository contents are fetched with git, results go to the job summary.
+#   * H1: input `app_commit` (full SHA). BEFORE any dependency install and before any secret exists, scripts/verify-app-cas.mjs fetches only that
+#     commit of the public app repository (github.com only), hashes src/lib/minijob/cloud-cas.ts and compares it with the copy the harness
+#     imports; mismatch / missing file / malformed SHA = failure. The job summary shows app_commit and both hashes.
+#   * H2: secrets exist only in job `run`, which is bound to the GitHub Environment `mjc-preview` (required reviewer and branch rule are set by the
+#     owner in the repository settings). Job `checks` has no environment and no secrets; it ends with the confirmation guard, so a wrong
+#     confirmation text stops there (job `run` is then skipped and the Environment is not touched).
 #   * Secrets exist in exactly ONE step. Install, typecheck, unit tests, scanner tests and the sandbox canary run without any secret.
 #   * The harness (and every npm dependency it loads) runs inside a network namespace that contains ONLY loopback. The single reachable
-#     peer is an egress gateway that speaks TLS for the exact host sqbrwealracpgkkhozii.supabase.co and forwards only the harness's endpoints.
+#     peer is an egress gateway that speaks TLS for the exact Preview host and forwards only the harness's endpoints.
 #   * Everything the sandbox wrote is scanned recursively before ANY of it is shown; a finding discards the output.
 name: mjc-preview-part1
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "test (C1-C7) or recover (remove marked rows of A/B left by an aborted run)"
+        description: "test (C1-C8) or recover (remove marked rows of A/B left by an aborted run)"
         required: true
         default: test
         type: choice
         options: [test, recover]
       confirm:
         description: "type exactly RUN-PREVIEW-ONLY"
+        required: true
+        type: string
+      app_commit:
+        description: "full 40-hex SHA of the app commit whose cloud-cas.ts the harness must be identical to (RC2 code commit)"
         required: true
         type: string
 permissions:
@@ -27,15 +37,18 @@ concurrency:
 defaults:
   run:
     shell: bash
+env:
+  RUNNER_ZIP_NAME: MJC-PHASE-5.26.18-evidence.zip
+  RUNNER_ZIP_SHA256: "ff7726120573d3ff8825c50070f1bb266cb4554c85ef99bd31dbc481fe45c40b"
+  TOOLS_ZIP_SHA256: "b931bcdabd81bb6cc9fad3607de024501ccd453d7a283bec21756bbd94ded78e"
+  LOCK_SHA256: "f3e21750f85e81d62a9a93a8ef3dcc73cee4487b9a8baee999074a9ff503083f"
+  PREVIEW_HOST: sqbrwealracpgkkhozii.supabase.co
+  APP_COMMIT: ${{ inputs.app_commit }}
 jobs:
-  part1:
+  checks:
+    # No environment and NO secrets: everything that can be proven without them, then the confirmation guard.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    env:
-      RUNNER_ZIP_SHA256: "b6cbd029fd650019263bf7409ada54c06fe02eddd0a908fc29b60f3c30c5e0d7"
-      TOOLS_ZIP_SHA256: "b931bcdabd81bb6cc9fad3607de024501ccd453d7a283bec21756bbd94ded78e"
-      LOCK_SHA256: "f3e21750f85e81d62a9a93a8ef3dcc73cee4487b9a8baee999074a9ff503083f"
-      PREVIEW_HOST: sqbrwealracpgkkhozii.supabase.co
     steps:
       - name: 1 fetch repository contents with git (no third-party action)
         env:
@@ -50,56 +63,73 @@ jobs:
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           git fetch -q --depth=1 origin "${GITHUB_SHA}"
           git checkout -q FETCH_HEAD
-          ls -l MJC-PHASE-5.26.12-evidence.zip mjc-5291-tools.zip
+          ls -l "${RUNNER_ZIP_NAME}" mjc-5291-tools.zip scripts/verify-app-cas.mjs scripts/part1-prepare.sh
 
       - name: 2 verify pinned inputs (no secrets)
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/src"
-          echo "${RUNNER_ZIP_SHA256}  MJC-PHASE-5.26.12-evidence.zip" | sha256sum -c -
-          echo "${TOOLS_ZIP_SHA256}  mjc-5291-tools.zip" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/in/pkg" "$RUNNER_TEMP/in/tools-x"
-          unzip -q MJC-PHASE-5.26.12-evidence.zip -d "$RUNNER_TEMP/in/pkg"
-          unzip -q mjc-5291-tools.zip -d "$RUNNER_TEMP/in/tools-x"
-          (cd "$RUNNER_TEMP/in/pkg" && sha256sum -c SHA256SUMS)
-          (cd "$RUNNER_TEMP/in/tools-x/tools" && sha256sum -c SHA256SUMS)
-          echo "${LOCK_SHA256}  $RUNNER_TEMP/in/pkg/runner/package-lock.json" | sha256sum -c -
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" verify
+
+      - name: 2b H1 - the harness copy of cloud-cas.ts must equal the app file at app_commit (no secrets; github.com only)
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" h1
 
       - name: 3 install dependencies from the lockfile, scripts disabled, then typecheck and unit tests (no secrets)
-        run: |
-          set -euo pipefail
-          cp -a "$RUNNER_TEMP/in/pkg/runner" "$RUNNER_TEMP/runner"
-          cd "$RUNNER_TEMP/runner"
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run typecheck
-          npm run test:unit
-          sudo install -d -m 0755 /opt/mjc
-          sudo rm -rf /opt/mjc/runner /opt/mjc/tools
-          sudo cp -a "$RUNNER_TEMP/runner" /opt/mjc/runner
-          sudo cp -a "$RUNNER_TEMP/in/tools-x/tools" /opt/mjc/tools
-          sudo chown -R root:root /opt/mjc
-          sudo chmod -R go-w /opt/mjc
-          sudo chmod 0755 /opt/mjc/tools/sandbox-run.sh /opt/mjc/tools/inner.sh /opt/mjc/tools/make-certs.sh
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" install
 
-      - name: 4 scanner and gateway-policy tests (no secrets)
-        run: |
-          set -euo pipefail
-          node --test /opt/mjc/tools/leak-scan.test.mjs /opt/mjc/tools/policy.test.mjs
+      - name: 4 scanner, gateway-policy and H1 tests (no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" tests
 
       - name: 5 sandbox canary - isolation must hold BEFORE any secret is used (no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" canary
+
+      - name: 6 confirmation guard (no secrets) - a wrong text stops here; the secrets job is skipped
+        env:
+          MJC_CONFIRM: ${{ inputs.confirm }}
         run: |
           set -euo pipefail
-          MJC_NODE_BIN="$(command -v node)"
-          export MJC_RUNNER_DIR=/opt/mjc/runner MJC_NODE_BIN
-          sudo --preserve-env=MJC_RUNNER_DIR,MJC_NODE_BIN /opt/mjc/tools/sandbox-run.sh canary | tee "$RUNNER_TEMP/canary.json"
-          # negative control: the same canary WITHOUT the sandbox must FAIL on this runner (proves the canary can detect a missing sandbox)
-          # the redirect target is a file of the runner user in RUNNER_TEMP on purpose (sudo is not meant to write it)
-          # shellcheck disable=SC2024
-          if sudo --preserve-env=MJC_RUNNER_DIR,MJC_NODE_BIN /opt/mjc/tools/sandbox-run.sh control > "$RUNNER_TEMP/canary-control.json" 2>&1; then
-            echo "negative control unexpectedly PASSED - canary is not trustworthy"; exit 1
-          fi
-          echo "negative control failed as required"
-          sudo rm -rf /run/mjc
+          [ "${MJC_CONFIRM}" = "RUN-PREVIEW-ONLY" ] || { echo "REFUSED: confirmation text"; exit 2; }
+          echo "guard passed: job run (Environment mjc-preview) follows"
+
+      - name: 7 cleanup
+        if: always()
+        run: |
+          sudo rm -rf /run/mjc "$RUNNER_TEMP/src" "$RUNNER_TEMP/in" "$RUNNER_TEMP/runner" || true
+
+  run:
+    needs: checks
+    if: ${{ inputs.confirm == 'RUN-PREVIEW-ONLY' }}
+    # H2: the ONLY job that reads secrets; they are read from this Environment (required reviewer and branch rule are owner settings).
+    environment: mjc-preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: 1 fetch repository contents with git (no third-party action)
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraheader
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "${{ github.token }}" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD
+          ls -l "${RUNNER_ZIP_NAME}" mjc-5291-tools.zip scripts/verify-app-cas.mjs scripts/part1-prepare.sh
+
+      - name: 2 verify pinned inputs (no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" verify
+
+      - name: 2b H1 - the harness copy of cloud-cas.ts must equal the app file at app_commit (no secrets; github.com only)
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" h1
+
+      - name: 3 install dependencies from the lockfile, scripts disabled, then typecheck and unit tests (no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" install
+
+      - name: 4 scanner, gateway-policy and H1 tests (no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" tests
+
+      - name: 5 sandbox canary - isolation must hold BEFORE any secret is used (no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" canary
 
       - name: 6 run the harness inside the sandbox, scan everything, then (only if clean) publish the report
         env:
@@ -110,11 +140,13 @@ jobs:
           MJC_PREVIEW_KEY: ${{ secrets.MJC_PREVIEW_KEY }}
           MJC_RUN_MODE: ${{ inputs.mode }}
           MJC_CONFIRM: ${{ inputs.confirm }}
+          APP_COMMIT: ${{ inputs.app_commit }}
         run: |
           set +x
           set -uo pipefail
           set +e   # GitHub starts bash with -e: the scan, the discard and the cleanup below must run even when the harness or the launcher fails
           [ "${MJC_CONFIRM}" = "RUN-PREVIEW-ONLY" ] || { echo "REFUSED: confirmation text"; exit 2; }
+          [[ "${APP_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: app_commit is not a full SHA"; exit 2; }
           [[ "${MJC_A_EMAIL}" =~ ^mjc-cas-a-[0-9]{8}-[a-z0-9]{4}@example\.test$ ]] || { echo "REFUSED: e-mail A does not match the template"; exit 2; }
           [[ "${MJC_B_EMAIL}" =~ ^mjc-cas-b-[0-9]{8}-[a-z0-9]{4}@example\.test$ ]] || { echo "REFUSED: e-mail B does not match the template"; exit 2; }
           case "${MJC_PREVIEW_KEY}" in sb_secret_*) echo "REFUSED: secret key"; exit 2 ;; esac
@@ -141,7 +173,7 @@ jobs:
           emit_secrets | env -u MJC_A_EMAIL -u MJC_A_PASSWORD -u MJC_B_EMAIL -u MJC_B_PASSWORD -u MJC_PREVIEW_KEY sudo "$MJC_NODE_BIN" /opt/mjc/tools/leak-scan.mjs --dir /run/mjc/out --secrets-stdin --require-names MJC_A_EMAIL,MJC_A_PASSWORD,MJC_B_EMAIL,MJC_B_PASSWORD,MJC_PREVIEW_KEY > "$RUNNER_TEMP/scan.json"
           SCAN="${PIPESTATUS[1]}"
           if [ "$SCAN" -eq 0 ]; then
-            { echo "## MJC Preview Part 1 (C1-C7) - harness exit code ${RC}"; echo "leak scan: CLEAN ($(grep -o '"files_scanned":[0-9]*' "$RUNNER_TEMP/scan.json"))"; echo '```'; sudo cat /run/mjc/out/stdout.txt; echo '```'; echo "stderr (recovery text, if any):"; echo '```'; sudo cat /run/mjc/out/stderr.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            { echo "## MJC Preview Part 1 (C1-C8) - harness exit code ${RC}"; echo "app_commit (cloud-cas.ts verified byte-identical in step H1): ${APP_COMMIT}"; echo "leak scan: CLEAN ($(grep -o '"files_scanned":[0-9]*' "$RUNNER_TEMP/scan.json"))"; echo '```'; sudo cat /run/mjc/out/stdout.txt; echo '```'; echo "stderr (recovery text, if any):"; echo '```'; sudo cat /run/mjc/out/stderr.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "LEAK SCAN DID NOT PASS (exit ${SCAN}: findings or scan error) - sandbox output discarded, nothing is published. Finding classes and file names (names with secrets are shown as hashes):"
             cat "$RUNNER_TEMP/scan.json"
