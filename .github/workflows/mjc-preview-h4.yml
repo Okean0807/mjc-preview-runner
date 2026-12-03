@@ -1,0 +1,219 @@
+# MJC Preview H4 (T-29) - the REAL app code (cloud.ts + store.ts + supabase client, built from app_commit) against Preview, series H4-1..H4-4.
+# Separate workflow on purpose (not a mode of mjc-preview-part1): the Part 1 workflow, its pinned zips, its gateway policy and its canary stay byte-identical,
+# so the accepted C1-C8 evidence cannot be affected. H4 reuses the same guarantees:
+#   * NO third-party actions: contents via git, Bun from the vendor's release URL with a pinned SHA-256, results in the job summary.
+#   * app_commit (full SHA) -> the app source of exactly that commit is fetched with git, dependencies come strictly from ITS bun.lock
+#     (bun install --frozen-lockfile --ignore-scripts), the bundle is built without any secret. No copies of app files exist, so no drift.
+#   * hand-over to the secrets job without artifacts: the secrets job rebuilds the bundle from the same commit BEFORE any secret exists and must
+#     reproduce the SHA-256 computed by the secret-free job (needs.checks.outputs.bundle_sha256); a mismatch stops the run.
+#   * H2: secrets only in job `run`, bound to the GitHub Environment `mjc-preview`, only after the text RUN-PREVIEW-ONLY; same five secrets, none new.
+#   * the harness (and the bundle) runs inside the network namespace with ONLY loopback; the single peer is the egress gateway for the exact Preview host.
+#     H4 gateway policy (policy-h4.mjs): auth token/user/logout, rest backups, functions delete-account; everything else is refused locally.
+#   * dry run: on a pull request (no inputs, no secrets) both commits of h4/dryrun-commits.txt are built and checked; the job with secrets cannot start.
+name: mjc-preview-h4
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "type exactly RUN-PREVIEW-ONLY"
+        required: true
+        type: string
+      app_commit:
+        description: "full 40-hex SHA of the app commit to build and test (the release commit)"
+        required: true
+        type: string
+  pull_request:
+    paths:
+      - ".github/workflows/mjc-preview-h4.yml"
+      - "h4/**"
+      - "scripts/h4-*"
+permissions:
+  contents: read
+concurrency:
+  group: mjc-preview-h4
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  RUNNER_ZIP_NAME: MJC-PHASE-5.26.18-evidence.zip
+  RUNNER_ZIP_SHA256: "ff7726120573d3ff8825c50070f1bb266cb4554c85ef99bd31dbc481fe45c40b"
+  TOOLS_ZIP_SHA256: "b931bcdabd81bb6cc9fad3607de024501ccd453d7a283bec21756bbd94ded78e"
+  LOCK_SHA256: "f3e21750f85e81d62a9a93a8ef3dcc73cee4487b9a8baee999074a9ff503083f"
+  BUN_VERSION: "1.4.4"
+  BUN_ZIP_SHA256: "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c"
+jobs:
+  checks:
+    # No environment and NO secrets.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      bundle_sha256: ${{ steps.hash.outputs.bundle_sha256 }}
+    steps:
+      - name: 1 fetch repository contents with git (no third-party action)
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraheader
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "${{ github.token }}" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD
+          ls -l "${RUNNER_ZIP_NAME}" mjc-5291-tools.zip scripts/h4-prepare.sh scripts/h4-build.mjs h4/app-entry.ts
+
+      - name: 2 select the app commit(s)
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_COMMIT: ${{ inputs.app_commit }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then COMMITS="$INPUT_COMMIT"; else COMMITS="$(tr '\n' ' ' < "$RUNNER_TEMP/src/h4/dryrun-commits.txt")"; fi
+          for c in $COMMITS; do [[ "$c" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: app_commit is not a full lowercase SHA"; exit 2; }; done
+          echo "APP_COMMITS=${COMMITS}" >> "$GITHUB_ENV"
+          echo "app commits: ${COMMITS}"
+
+      - name: 3 verify pinned inputs (no secrets) - same pins as Part 1
+        run: bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" verify
+
+      - name: 4 resolve the Preview host from the pinned Part 1 workflow (not printed)
+        run: bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" resolve
+
+      - name: 5 pinned Bun
+        run: bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" bun
+
+      - name: 6 install tools (pinned) + reviewed H4 overlay
+        run: bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" tools
+
+      - name: 7 build the bundle(s) from the app commit(s), strictly from the app's bun.lock (no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" build
+
+      - id: hash
+        name: 7b bundle hash for the secrets job
+        run: |
+          set -euo pipefail
+          last="$(echo ${APP_COMMITS} | tr ' ' '\n' | tail -1)"
+          echo "bundle_sha256=$(sha256sum "$RUNNER_TEMP/h4-bundles/$last/cloud.bundle.mjs" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: 8 offline tests (scanner, policies, gateway drop-response, build, stub, H1)
+        run: bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" tests
+
+      - name: 9 offline dry run of H4-1..H4-4 against the in-process fake (no network, no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" dryrun
+
+      - name: 10 sandbox canary - isolation must hold BEFORE any secret is used (no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" canary
+
+      - name: 11 confirmation guard (no secrets) - a wrong text stops here; the secrets job is skipped
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          MJC_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          [ "${MJC_CONFIRM}" = "RUN-PREVIEW-ONLY" ] || { echo "REFUSED: confirmation text"; exit 2; }
+          echo "guard passed: job run (Environment mjc-preview) follows"
+
+      - name: 12 cleanup
+        if: always()
+        run: |
+          sudo rm -rf /run/mjc "$RUNNER_TEMP/src" "$RUNNER_TEMP/in" "$RUNNER_TEMP/h4-bundles" "$RUNNER_TEMP/bun" || true
+
+  run:
+    needs: checks
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm == 'RUN-PREVIEW-ONLY' }}
+    # H2: the ONLY job that reads secrets; they are read from this Environment (required reviewer and branch rule are owner settings).
+    environment: mjc-preview
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: 1 fetch repository contents with git (no third-party action)
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: http.extraheader
+        run: |
+          set -euo pipefail
+          AUTH_B64="$(printf 'x-access-token:%s' "${{ github.token }}" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+          mkdir -p "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD
+
+      - name: 2 validate the app commit, verify pinned inputs, resolve host (no secrets)
+        env:
+          INPUT_COMMIT: ${{ inputs.app_commit }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: app_commit is not a full lowercase SHA"; exit 2; }
+          echo "APP_COMMITS=${INPUT_COMMIT}" >> "$GITHUB_ENV"
+          bash "$RUNNER_TEMP/src/scripts/part1-prepare.sh" verify
+          bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" resolve
+
+      - name: 3 pinned Bun, tools, and the bundle REBUILT from the commit - must be identical to the secret-free job (no secrets)
+        env:
+          EXPECT_SHA256: ${{ needs.checks.outputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" bun
+          bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" tools
+          bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" build
+
+      - name: 4 sandbox canary - isolation must hold BEFORE any secret is used (no secrets)
+        run: bash "$RUNNER_TEMP/src/scripts/h4-prepare.sh" canary
+
+      - name: 5 run H4 inside the sandbox, scan everything, then (only if clean) publish the report
+        env:
+          MJC_A_EMAIL: ${{ secrets.MJC_A_EMAIL }}
+          MJC_A_PASSWORD: ${{ secrets.MJC_A_PASSWORD }}
+          MJC_B_EMAIL: ${{ secrets.MJC_B_EMAIL }}
+          MJC_B_PASSWORD: ${{ secrets.MJC_B_PASSWORD }}
+          MJC_PREVIEW_KEY: ${{ secrets.MJC_PREVIEW_KEY }}
+          MJC_CONFIRM: ${{ inputs.confirm }}
+          APP_COMMIT: ${{ inputs.app_commit }}
+          BUNDLE_SHA256: ${{ needs.checks.outputs.bundle_sha256 }}
+        run: |
+          set +x
+          set -uo pipefail
+          set +e   # the scan, the discard and the cleanup below must run even when the run or the launcher fails
+          [ "${MJC_CONFIRM}" = "RUN-PREVIEW-ONLY" ] || { echo "REFUSED: confirmation text"; exit 2; }
+          [[ "${APP_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: app_commit is not a full SHA"; exit 2; }
+          [[ "${MJC_A_EMAIL}" =~ ^mjc-cas-a-[0-9]{8}-[a-z0-9]{4}@example\.test$ ]] || { echo "REFUSED: e-mail A does not match the template"; exit 2; }
+          [[ "${MJC_B_EMAIL}" =~ ^mjc-cas-b-[0-9]{8}-[a-z0-9]{4}@example\.test$ ]] || { echo "REFUSED: e-mail B does not match the template"; exit 2; }
+          case "${MJC_PREVIEW_KEY}" in sb_secret_*) echo "REFUSED: secret key"; exit 2 ;; esac
+          [ -n "${MJC_A_PASSWORD}" ] && [ -n "${MJC_B_PASSWORD}" ] && [ -n "${MJC_PREVIEW_KEY}" ] || { echo "REFUSED: empty value"; exit 2; }
+          [ "$(sha256sum /opt/mjc/h4/cloud.bundle.mjs | cut -d' ' -f1)" = "${BUNDLE_SHA256}" ] || { echo "REFUSED: installed bundle differs from the hash of the secret-free job"; exit 2; }
+          MJC_NODE_BIN="$(command -v node)"
+          export MJC_RUNNER_DIR=/opt/mjc/h4 MJC_NODE_BIN
+          # Secret transport as in Part 1: NUL-terminated NAME=value records written by the printf BUILTIN into a pipe; nothing in argv, files or the sudo environment.
+          emit_secrets() {
+            printf 'MJC_A_EMAIL=%s\0' "${MJC_A_EMAIL}"
+            printf 'MJC_A_PASSWORD=%s\0' "${MJC_A_PASSWORD}"
+            printf 'MJC_B_EMAIL=%s\0' "${MJC_B_EMAIL}"
+            printf 'MJC_B_PASSWORD=%s\0' "${MJC_B_PASSWORD}"
+            printf 'MJC_PREVIEW_KEY=%s\0' "${MJC_PREVIEW_KEY}"
+          }
+          emit_secrets | env -u MJC_A_EMAIL -u MJC_A_PASSWORD -u MJC_B_EMAIL -u MJC_B_PASSWORD -u MJC_PREVIEW_KEY sudo --preserve-env=MJC_RUNNER_DIR,MJC_NODE_BIN,MJC_PREVIEW_HOST /opt/mjc/tools/sandbox-run-h4.sh h4
+          PS=("${PIPESTATUS[@]}")
+          RC="${PS[1]}"
+          if [ "$RC" -eq 0 ] && [ "${PS[0]}" -ne 0 ]; then RC=7; fi
+          # shellcheck disable=SC2024
+          emit_secrets | env -u MJC_A_EMAIL -u MJC_A_PASSWORD -u MJC_B_EMAIL -u MJC_B_PASSWORD -u MJC_PREVIEW_KEY sudo "$MJC_NODE_BIN" /opt/mjc/tools/leak-scan.mjs --dir /run/mjc/out --secrets-stdin --require-names MJC_A_EMAIL,MJC_A_PASSWORD,MJC_B_EMAIL,MJC_B_PASSWORD,MJC_PREVIEW_KEY > "$RUNNER_TEMP/scan.json"
+          SCAN="${PIPESTATUS[1]}"
+          if [ "$SCAN" -eq 0 ]; then
+            { echo "## MJC Preview H4 (H4-1..H4-4) - exit code ${RC}"; echo "app_commit: ${APP_COMMIT}"; echo "bundle sha256 (identical in the secret-free job and rebuilt in this job): ${BUNDLE_SHA256}"; echo "leak scan: CLEAN ($(grep -o '"files_scanned":[0-9]*' "$RUNNER_TEMP/scan.json"))"; echo '```'; sudo cat /run/mjc/out/stdout.txt; echo '```'; echo "stderr:"; echo '```'; sudo cat /run/mjc/out/stderr.txt; echo '```'; echo "gateway (method/path/status only):"; echo '```'; sudo cat /run/mjc/out/gateway.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "LEAK SCAN DID NOT PASS (exit ${SCAN}: findings or scan error) - sandbox output discarded, nothing is published. Finding classes and file names (names with secrets are shown as hashes):"
+            cat "$RUNNER_TEMP/scan.json"
+          fi
+          sudo rm -rf /run/mjc
+          [ "$SCAN" -eq 0 ] || exit 9
+          exit "$RC"
+
+      - name: 6 cleanup
+        if: always()
+        run: |
+          sudo rm -rf /run/mjc "$RUNNER_TEMP/src" "$RUNNER_TEMP/in" "$RUNNER_TEMP/h4-bundles" "$RUNNER_TEMP/bun" || true
