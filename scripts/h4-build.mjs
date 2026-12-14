@@ -26,6 +26,7 @@ export function capabilityProbe(bundleText) {
   return {
     settlePendingWrite: /\bfunction settlePendingWrite\b/.test(bundleText), // T-28 (R6)
     accountGone: /\bclass AccountGoneError\b/.test(bundleText), // T-20 (R5)
+    cloudE2E: /\bfunction grantCloudConsent\b/.test(bundleText) && /\bfunction setupCloudVault\b/.test(bundleText), // v1.1 (T-45)
   };
 }
 
@@ -96,7 +97,7 @@ export function summaryLines(m, label = "H4 bundle") {
     `bundle sha256: ${m.bundle_sha256} (${m.bundle_bytes} bytes)`,
     `entry sha256: ${m.entry_sha256}`,
     `bun.lock sha256: ${m.lockfile_sha256}; bun ${m.bun_version}`,
-    `capabilities in bundle: settlePendingWrite=${m.capabilities.settlePendingWrite} (T-28), AccountGoneError=${m.capabilities.accountGone} (T-20)`,
+    `capabilities in bundle: settlePendingWrite=${m.capabilities.settlePendingWrite} (T-28), AccountGoneError=${m.capabilities.accountGone} (T-20), cloudE2E=${m.capabilities.cloudE2E} (v1.1)`,
     ...Object.entries(m.scenarios).map(([k, v]) => `${k}: ${v}`),
   ];
 }

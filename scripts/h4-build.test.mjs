@@ -18,11 +18,13 @@ test("hash hand-over: identical passes, any difference or malformed expectation 
   assert.equal(isHex64(h), true);
 });
 
-test("capability probe finds the two later features by declaration, not by mention", () => {
+test("capability probe finds the later features by declaration, not by mention", () => {
   const withBoth = "class AccountGoneError extends Error {}\nfunction settlePendingWrite(remote) {}\n";
-  assert.deepEqual(capabilityProbe(withBoth), { settlePendingWrite: true, accountGone: true });
-  assert.deepEqual(capabilityProbe("// settlePendingWrite AccountGoneError mentioned only\n"), { settlePendingWrite: false, accountGone: false });
-  assert.deepEqual(capabilityProbe(""), { settlePendingWrite: false, accountGone: false });
+  assert.deepEqual(capabilityProbe(withBoth), { settlePendingWrite: true, accountGone: true, cloudE2E: false });
+  const withV11 = withBoth + "function grantCloudConsent() {}\nfunction setupCloudVault() {}\n";
+  assert.deepEqual(capabilityProbe(withV11), { settlePendingWrite: true, accountGone: true, cloudE2E: true });
+  assert.deepEqual(capabilityProbe("// settlePendingWrite AccountGoneError grantCloudConsent setupCloudVault\n"), { settlePendingWrite: false, accountGone: false, cloudE2E: false });
+  assert.deepEqual(capabilityProbe(""), { settlePendingWrite: false, accountGone: false, cloudE2E: false });
 });
 
 test("expected outcomes mark H4-3 / H4-4 as EXPECTED FAIL when the capability is absent", () => {

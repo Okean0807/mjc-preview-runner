@@ -12,6 +12,9 @@ export const ROUTES = [
   { id: "auth-user", path: "/auth/v1/user", methods: ["GET"], query: (q) => q === "" },
   { id: "auth-logout", path: "/auth/v1/logout", methods: ["POST"], query: (q) => q === "" || /^scope=(global|local|others)$/.test(q) },
   { id: "rest-backups", path: "/rest/v1/backups", methods: ["GET", "POST", "PATCH", "DELETE"], query: (q) => q.length <= 2000 && /^[\x21-\x7e]*$/.test(q) && !q.includes("#") && !q.includes("\\") },
+  { id: "rest-user-cloud-consent", path: "/rest/v1/user_cloud_consent", methods: ["GET"], query: (q) => q.length <= 2000 && /^[\x21-\x7e]*$/.test(q) && !q.includes("#") && !q.includes("\\") },
+  { id: "rpc-grant-cloud-consent", path: "/rest/v1/rpc/grant_cloud_consent", methods: ["POST"], query: (q) => q === "" },
+  { id: "rpc-withdraw-cloud-consent", path: "/rest/v1/rpc/withdraw_cloud_consent", methods: ["POST"], query: (q) => q === "" },
   { id: "fn-delete-account", path: "/functions/v1/delete-account", methods: ["POST"], query: (q) => q === "" },
 ];
 

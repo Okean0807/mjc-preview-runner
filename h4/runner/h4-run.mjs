@@ -6,11 +6,46 @@ import { installBrowserStub, createDevice } from "./browser-stub.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const WRITE = (m) => m === "POST" || m === "PATCH";
+const enc = new TextEncoder();
+const dec = new TextDecoder("utf-8", { fatal: true });
+const b64ToBytes = (s) => Uint8Array.from(Buffer.from(s, "base64"));
+
+async function decryptEnvelopeV1(envelope, userId, passphrase, dekCache) {
+  const keyId = `${userId}:${envelope.vault_id}`;
+  let dek = dekCache.get(keyId);
+  if (!dek) {
+    const subtle = globalThis.crypto.subtle;
+    const baseKey = await subtle.importKey("raw", enc.encode(passphrase.normalize("NFKC")), "PBKDF2", false, ["deriveKey"]);
+    const kek = await subtle.deriveKey(
+      { name: "PBKDF2", hash: "SHA-256", salt: b64ToBytes(envelope.kdf.salt), iterations: envelope.kdf.iter },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["decrypt"],
+    );
+    const rawDek = await subtle.decrypt(
+      { name: "AES-GCM", iv: b64ToBytes(envelope.wrappedDek.iv), additionalData: enc.encode(`mjt-wrap-v1|user_id=${userId}|vault_id=${envelope.vault_id}|slot=passphrase`) },
+      kek,
+      b64ToBytes(envelope.wrappedDek.ct),
+    );
+    dek = await subtle.importKey("raw", rawDek, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+    dekCache.set(keyId, dek);
+  }
+  const plain = await globalThis.crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: b64ToBytes(envelope.iv), additionalData: enc.encode(`mjt-backup-v1|user_id=${userId}|vault_id=${envelope.vault_id}|v=1|rev=${envelope.rev}`) },
+    dek,
+    b64ToBytes(envelope.ct),
+  );
+  return JSON.parse(dec.decode(plain));
+}
 
 export async function runH4({ env, bundlePath, emit = (l) => process.stdout.write(l + "\n") }) {
   const need = ["MJC_A_EMAIL", "MJC_A_PASSWORD", "MJC_B_EMAIL", "MJC_B_PASSWORD", "MJC_PREVIEW_KEY", "MJC_PREVIEW_URL"];
   for (const k of need) if (!env[k]) throw new Error(`missing ${k}`);
-  const secrets = [env.MJC_A_EMAIL, env.MJC_A_PASSWORD, env.MJC_B_EMAIL, env.MJC_B_PASSWORD, env.MJC_PREVIEW_KEY, env.MJC_PREVIEW_URL, new URL(env.MJC_PREVIEW_URL).host].filter((s) => s && s.length > 3);
+  // Known test passphrases kept strictly in runner memory (never persisted, redacted from output).
+  const VAULT_PASS_A = "mjc-h4-vault-passphrase-A-v11";
+  const VAULT_PASS_B = "mjc-h4-vault-passphrase-B-v11";
+  const secrets = [env.MJC_A_EMAIL, env.MJC_A_PASSWORD, env.MJC_B_EMAIL, env.MJC_B_PASSWORD, env.MJC_PREVIEW_KEY, env.MJC_PREVIEW_URL, new URL(env.MJC_PREVIEW_URL).host, VAULT_PASS_A, VAULT_PASS_B].filter((s) => s && s.length > 3);
   const redact = (s) => secrets.reduce((t, v) => t.split(v).join("***"), String(s));
   const say = (l) => emit(redact(l));
 
@@ -53,6 +88,7 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
 
   const bundleUrl = pathToFileURL(bundlePath).href;
   const devices = [];
+  const dekCache = new Map();
   async function openDevice(name) {
     const dev = createDevice(name);
     stub.activate(dev);
@@ -63,6 +99,7 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
   }
   const on = (d) => stub.activate(d.dev);
   const st = (d) => d.mod.cloud.getSyncState();
+  const isV11 = (d) => typeof d.mod.cloud.grantCloudConsent === "function" && typeof d.mod.cloud.setupCloudVault === "function";
   async function until(fn, ms, label) {
     const end = Date.now() + ms;
     while (Date.now() < end) { if (await fn()) return true; await sleep(100); }
@@ -82,13 +119,33 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
     await sleep(300);
     await quiet(d);
   }
+  async function ensureConsentAndVault(d, { passphrase, createIfEmpty }) {
+    if (!isV11(d)) return;
+    on(d);
+    await d.mod.cloud.grantCloudConsent({ policyText: "mjc-h4-test-consent-v1.1", locale: "de" });
+    if (createIfEmpty) {
+      await d.mod.cloud.setupCloudVault({ passphrase, optIn: false });
+    } else {
+      await d.mod.cloud.unlockCloudVault({ passphrase, optIn: false });
+      await sleep(300);
+      await quiet(d);
+    }
+  }
   async function readRow(d) {
     on(d);
     const { data, error } = await d.mod.supabase.from("backups").select("payload, updated_at").eq("user_id", d.uid).maybeSingle();
     if (error) throw new Error("read row failed");
     return data;
   }
-  const jobIds = (row) => (row?.payload?.jobs ?? []).map((j) => j.id);
+  const isEncryptedWire = (row) => row?.payload?.v === 1 && row?.payload?.alg === "AES-256-GCM" && !("jobs" in (row?.payload ?? {}));
+  async function jobIds(row, uid, passphrase) {
+    if (!row?.payload) return [];
+    if (isEncryptedWire(row)) {
+      const plain = await decryptEnvelopeV1(row.payload, uid, passphrase, dekCache);
+      return (plain?.jobs ?? []).map((j) => j.id);
+    }
+    return (row.payload.jobs ?? []).map((j) => j.id);
+  }
   const newJob = (id) => ({ id, name: `H4 ${id}`, color: "#0d9488", mode: "flex" });
   async function editAndWaitWrite(d, id) {
     on(d);
@@ -127,15 +184,18 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
         await login(a1, env.MJC_A_EMAIL, env.MJC_A_PASSWORD);
         const pre = await readRow(a1);
         check("A starts without a cloud row", pre === null);
+        await ensureConsentAndVault(a1, { passphrase: VAULT_PASS_A, createIfEmpty: true });
         await editAndWaitWrite(a1, "h4-j1");
         let row = await readRow(a1);
-        check("first edit reached the cloud (insert)", jobIds(row).includes("h4-j1"));
+        if (isV11(a1)) check("cloud payload is an encrypted v:1 envelope (no plaintext)", isEncryptedWire(row));
+        check("first edit reached the cloud (insert)", (await jobIds(row, a1.uid, VAULT_PASS_A)).includes("h4-j1"));
         const w1 = writes();
         on(a1); await a1.mod.cloud.backupNow();
         check("explicit backupNow after fetchRemote succeeded without conflict", st(a1).status === "synced", st(a1).status);
         await editAndWaitWrite(a1, "h4-j2");
         row = await readRow(a1);
-        check("second edit reached the cloud (latest version)", jobIds(row).includes("h4-j1") && jobIds(row).includes("h4-j2"));
+        const ids = await jobIds(row, a1.uid, VAULT_PASS_A);
+        check("second edit reached the cloud (latest version)", ids.includes("h4-j1") && ids.includes("h4-j2"));
         const patches = net.requests.filter((r) => r.method === "PATCH" && r.path === "/rest/v1/backups");
         const known = new Set(net.requests.flatMap((r) => [r.seenToken, r.returnedToken]).filter(Boolean));
         check("every conditional write used a token exactly as the server returned it", patches.length >= 2 && patches.every((p) => p.observed && known.has(p.observed)), `${patches.length} PATCH`);
@@ -148,10 +208,11 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
     a2 = await openDevice("A-dev2");
     await scenario("H4-2", "two independent instances under one user: second writer sees a conflict, nothing is overwritten silently", async (check) => {
       await login(a2, env.MJC_A_EMAIL, env.MJC_A_PASSWORD);
+      await ensureConsentAndVault(a2, { passphrase: VAULT_PASS_A, createIfEmpty: false });
       check("device 2 restored the cloud state", (a2.mod.store.getData().jobs ?? []).some((j) => j.id === "h4-j2"));
       await editAndWaitWrite(a2, "h4-j3");
       let row = await readRow(a2);
-      check("device 2 wrote j3", jobIds(row).includes("h4-j3"));
+      check("device 2 wrote j3", (await jobIds(row, a2.uid, VAULT_PASS_A)).includes("h4-j3"));
       // device 1 still holds the older state and edits without syncing
       on(a1);
       const before = writes();
@@ -160,7 +221,8 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
       await sleep(500);
       check("device 1 reports a conflict", st(a1).status === "conflict", st(a1).status);
       row = await readRow(a2);
-      check("cloud still holds j3 and does not hold j4 (no silent overwrite)", jobIds(row).includes("h4-j3") && !jobIds(row).includes("h4-j4"));
+      const ids = await jobIds(row, a2.uid, VAULT_PASS_A);
+      check("cloud still holds j3 and does not hold j4 (no silent overwrite)", ids.includes("h4-j3") && !ids.includes("h4-j4"));
       check("device 1 kept its local edit", (a1.mod.store.getData().jobs ?? []).some((j) => j.id === "h4-j4"));
     });
 
@@ -180,7 +242,7 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
         check("the armed write failed on the client (response dropped)", dropped && dropped.error, dropped?.error ?? "none");
         check("status after the dropped response is an error", st(a2).status === "error", st(a2).status);
         let row = await readRow(a2);
-        check("the server did apply the write", jobIds(row).includes("h4-j5"));
+        check("the server did apply the write", (await jobIds(row, a2.uid, VAULT_PASS_A)).includes("h4-j5"));
         // R6: a further local edit, then the next sync
         a2.mod.store.saveJob(newJob("h4-j6"));
         const w2 = writes();
@@ -189,9 +251,10 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
         await sleep(500);
         await quiet(a2);
         row = await readRow(a2);
+        const ids = await jobIds(row, a2.uid, VAULT_PASS_A);
         check("no conflict status after the dropped response", !statuses.some((s) => s.endsWith(":conflict")));
         check("status is synced", st(a2).status === "synced", st(a2).status);
-        check("cloud holds the latest version (j5 and j6)", jobIds(row).includes("h4-j5") && jobIds(row).includes("h4-j6"));
+        check("cloud holds the latest version (j5 and j6)", ids.includes("h4-j5") && ids.includes("h4-j6"));
       } finally { clearInterval(w); net.armDrop = false; }
     });
 
@@ -200,8 +263,9 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
     b2 = await openDevice("B-dev2");
     await scenario("H4-4", "own account deleted on another device: next write ends in the account-gone state, autosync stops", async (check) => {
       await login(b1, env.MJC_B_EMAIL, env.MJC_B_PASSWORD);
+      await ensureConsentAndVault(b1, { passphrase: VAULT_PASS_B, createIfEmpty: true });
       await editAndWaitWrite(b1, "h4-b1");
-      check("B's first write reached the cloud", jobIds(await readRow(b1)).includes("h4-b1"));
+      check("B's first write reached the cloud", (await jobIds(await readRow(b1), b1.uid, VAULT_PASS_B)).includes("h4-b1"));
       await login(b2, env.MJC_B_EMAIL, env.MJC_B_PASSWORD);
       on(b2);
       const del = await b2.mod.accountDelete.deleteMyAccount();
@@ -215,9 +279,14 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
       await until(() => writes() > before, 20000, "write after deletion").catch(() => {});
       await sleep(800);
       await quiet(b1);
-      const msg = st(b1).message ?? "";
-      check("status is error after the write on a deleted account", st(b1).status === "error", st(b1).status);
-      check("the error is the dedicated account-gone failure", typeof b1.mod.cloud.AccountGoneError === "function" && /./.test(msg), msg.slice(0, 60));
+      const s1 = st(b1);
+      const msg = s1.message ?? "";
+      // On v1.0 schema, FK 23503 -> AccountGoneError (status=error). On v1.1 schema, ON DELETE CASCADE removes user_cloud_consent first,
+      // so the BEFORE INSERT consent trigger raises 42501 -> refreshRemoteConsentStatus wipes keys and halts sync (status=idle, consentStatus=not_asked).
+      const stoppedByAccountGone = s1.status === "error" && /./.test(msg);
+      const stoppedByConsentCascade = isV11(b1) && s1.status === "idle" && (s1.consentStatus === "not_asked" || s1.consentStatus === "withdrawn") && s1.vaultUnlocked === false;
+      check("write on a deleted account stopped sync (account-gone or v1.1 consent cascade)", stoppedByAccountGone || stoppedByConsentCascade, `status=${s1.status} consent=${s1.consentStatus ?? "n/a"}`);
+      check("the bundle exposes AccountGoneError", typeof b1.mod.cloud.AccountGoneError === "function" && (stoppedByAccountGone || stoppedByConsentCascade), stoppedByAccountGone ? msg.slice(0, 60) : "v1.1 consent-cascade");
       const afterFirst = writes();
       b1.mod.store.saveJob(newJob("h4-b3"));
       on(b1); b1.mod.cloud.retryPending();
@@ -225,8 +294,17 @@ export async function runH4({ env, bundlePath, emit = (l) => process.stdout.writ
       check("no further write attempts (latch)", writes() === afterFirst, `${writes() - afterFirst} extra`);
     });
 
-    // ---------------------------------------------------------------- cleanup of A's row (B's account is gone)
-    try { on(a1); await a1.mod.supabase.from("backups").delete().eq("user_id", a1.uid); say("cleanup: A's cloud row removed"); } catch { say("cleanup: A's row could not be removed - delete users A and B in the Dashboard"); }
+    // ---------------------------------------------------------------- cleanup of A's row and consent (B's account is gone)
+    try {
+      on(a1);
+      if (isV11(a1)) {
+        await a1.mod.supabase.rpc("withdraw_cloud_consent");
+        say("cleanup: A's cloud consent withdrawn and cloud row removed");
+      } else {
+        await a1.mod.supabase.from("backups").delete().eq("user_id", a1.uid);
+        say("cleanup: A's cloud row removed");
+      }
+    } catch { say("cleanup: A's row could not be removed - delete users A and B in the Dashboard"); }
   } finally {
     globalThis.fetch = realFetch;
   }
