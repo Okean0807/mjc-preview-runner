@@ -60,7 +60,7 @@ case "$cmd" in
       has="$(node -e 'const m=JSON.parse(require("fs").readFileSync(process.argv[1]));console.log(m.capabilities.settlePendingWrite&&m.capabilities.accountGone?"full":"partial")' "$OUTB/$c/manifest.json")"
       if [ "$has" = full ] && [ "$r" -ne 0 ]; then echo "UNEXPECTED: full-capability commit failed the dry run"; rc=1; fi
       if [ "$has" = partial ] && [ "$r" -eq 0 ]; then echo "NOTE: commit without T-28/T-20 passed the dry run - the capability probe and the scenarios disagree"; rc=1; fi
-      [ "$has" = partial ] && echo "negative check: H4-3/H4-4 FAIL on this commit as predicted statically (dry run only; no run with secrets)"
+      if [ "$has" = partial ]; then echo "negative check: H4-3/H4-4 FAIL on this commit as predicted statically (dry run only; no run with secrets)"; fi
     done
     exit "$rc"
     ;;

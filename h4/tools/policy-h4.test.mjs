@@ -6,9 +6,16 @@ import { decide, faultRequest, makeDropBudget, ROUTES, FORWARD_REQ_HEADERS, FAUL
 const HOST = "aaaaaaaaaaaaaaaaaaaa.supabase.co"; // dummy, shape only
 const d = (method, url, hostHeader = HOST) => decide({ method, url, hostHeader }, HOST);
 
-test("allowed routes are exactly the five H4 endpoints", () => {
+test("allowed routes are exactly the eight H4 endpoints", () => {
   assert.deepEqual(ROUTES.map((r) => `${r.methods.join("|")} ${r.path}`).sort(), [
-    "GET|POST|PATCH|DELETE /rest/v1/backups", "GET /auth/v1/user", "POST /auth/v1/logout", "POST /auth/v1/token", "POST /functions/v1/delete-account",
+    "GET|POST|PATCH|DELETE /rest/v1/backups",
+    "GET /auth/v1/user",
+    "GET /rest/v1/user_cloud_consent",
+    "POST /auth/v1/logout",
+    "POST /auth/v1/token",
+    "POST /functions/v1/delete-account",
+    "POST /rest/v1/rpc/grant_cloud_consent",
+    "POST /rest/v1/rpc/withdraw_cloud_consent",
   ].sort());
 });
 
@@ -19,6 +26,9 @@ test("allowed requests", () => {
   assert.equal(d("POST", "/auth/v1/logout?scope=local").route, "auth-logout");
   assert.equal(d("GET", "/rest/v1/backups?select=payload,updated_at&user_id=eq.1").route, "rest-backups");
   assert.equal(d("PATCH", "/rest/v1/backups?user_id=eq.1&updated_at=eq.2026-01-01T00%3A00%3A00.000Z&select=updated_at").route, "rest-backups");
+  assert.equal(d("GET", "/rest/v1/user_cloud_consent?select=status,consent_epoch&user_id=eq.1").route, "rest-user-cloud-consent");
+  assert.equal(d("POST", "/rest/v1/rpc/grant_cloud_consent").route, "rpc-grant-cloud-consent");
+  assert.equal(d("POST", "/rest/v1/rpc/withdraw_cloud_consent").route, "rpc-withdraw-cloud-consent");
   assert.equal(d("POST", "/functions/v1/delete-account").route, "fn-delete-account");
 });
 
@@ -26,6 +36,9 @@ test("everything else is refused locally", () => {
   const cases = [
     ["POST", "/auth/v1/token?grant_type=otp", 403], ["POST", "/auth/v1/user", 405], ["GET", "/auth/v1/token", 405], ["POST", "/auth/v1/signup", 403],
     ["GET", "/auth/v1/admin/users", 403], ["GET", "/rest/v1/documents", 403], ["POST", "/rest/v1/rpc/x", 403], ["GET", "/rest/v1/", 403],
+    ["POST", "/rest/v1/user_cloud_consent", 405], ["PATCH", "/rest/v1/user_cloud_consent", 405], ["DELETE", "/rest/v1/user_cloud_consent", 405],
+    ["GET", "/rest/v1/rpc/grant_cloud_consent", 405], ["POST", "/rest/v1/rpc/grant_cloud_consent?x=1", 403],
+    ["GET", "/rest/v1/rpc/withdraw_cloud_consent", 405], ["POST", "/rest/v1/rpc/withdraw_cloud_consent?x=1", 403],
     ["GET", "/functions/v1/other", 403], ["POST", "/functions/v1/other", 403], ["GET", "/functions/v1/delete-account", 405],
     ["POST", "/functions/v1/delete-account?x=1", 403], ["POST", "/functions/v1/delete-account/", 403],
     ["GET", "/storage/v1/object/list", 403], ["GET", "/realtime/v1/websocket", 403], ["OPTIONS", "/rest/v1/backups", 405],
@@ -42,6 +55,8 @@ test("fault header: only the exact value, only POST/PATCH to backups", () => {
   assert.equal(faultRequest({ [FAULT_HEADER]: "drop-response-once" }, d("GET", "/rest/v1/backups"), "GET"), "ignored-route");
   assert.equal(faultRequest({ [FAULT_HEADER]: "drop-response-once" }, d("DELETE", "/rest/v1/backups"), "DELETE"), "ignored-route");
   assert.equal(faultRequest({ [FAULT_HEADER]: "drop-response-once" }, d("POST", "/auth/v1/token?grant_type=password"), "POST"), "ignored-route");
+  assert.equal(faultRequest({ [FAULT_HEADER]: "drop-response-once" }, d("POST", "/rest/v1/rpc/grant_cloud_consent"), "POST"), "ignored-route");
+  assert.equal(faultRequest({ [FAULT_HEADER]: "drop-response-once" }, d("POST", "/rest/v1/rpc/withdraw_cloud_consent"), "POST"), "ignored-route");
   assert.equal(faultRequest({ [FAULT_HEADER]: "drop-response-once" }, d("POST", "/functions/v1/delete-account"), "POST"), "ignored-route");
   assert.equal(faultRequest({ [FAULT_HEADER]: "Drop-Response-Once" }, ok, "PATCH"), "ignored-value");
   assert.equal(faultRequest({ [FAULT_HEADER]: "drop-response-twice" }, ok, "PATCH"), "ignored-value");
